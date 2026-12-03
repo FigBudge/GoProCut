@@ -31,6 +31,36 @@ powershell -ExecutionPolicy Bypass -File installer\build_installer.ps1
 ```
 Ergebnis: `dist\GoProCut_Setup_<version>.exe`. Er installiert ohne Adminrechte und bringt
 FFmpeg sowie die Visual-C++-Laufzeit mit, auf dem Zielrechner muss also nichts weiter installiert werden.
+Die Version kommt aus `pubspec.yaml`.
+
+## Updates veröffentlichen
+GoPro Cut fragt beim Start im Hintergrund
+`https://api.github.com/repos/FigBudge/GoProCut/releases/latest` ab und vergleicht den Tag
+(z. B. `v1.2.0`) mit der eigenen Version. Ist er neuer, erscheint ein Hinweis mit den Release-Notes;
+über das Menü (☰) → „Nach Updates suchen“ geht das auch von Hand. Ohne Internet passiert nichts.
+Bei „Jetzt installieren“ wird nach ungespeicherten Änderungen gefragt, `GoProCut_Setup_*.exe` aus
+dem Release in den Temp-Ordner geladen und mit `/SILENT /SUPPRESSMSGBOXES /NORESTART` gestartet.
+Der Installer schließt die laufende App und startet sie danach automatisch neu.
+
+Eine neue Version veröffentlichen (setzt `gh auth login` und einen sauberen Git-Stand voraus):
+```powershell
+# Patch: 1.1.0 -> 1.1.1, Notes werden aus den Commits erzeugt
+powershell -ExecutionPolicy Bypass -File installer\release.ps1
+
+# Mit eigener Beschreibung bzw. anderer Stufe
+powershell -ExecutionPolicy Bypass -File installer\release.ps1 -Bump minor -Notes "Neu: Hochformat-Export"
+powershell -ExecutionPolicy Bypass -File installer\release.ps1 -Version 2.0.0 -NotesFile notes.md
+
+# Nur anzeigen, was passieren würde
+powershell -ExecutionPolicy Bypass -File installer\release.ps1 -DryRun
+```
+Das Skript zählt die Version in `pubspec.yaml` und `installer\gopro_cut.iss` hoch, baut den Installer,
+committet, setzt den Tag `vX.Y.Z`, pusht und legt mit `gh release create` das Release mit
+`GoProCut_Setup_X.Y.Z.exe` als Anhang an. Die Release-Notes erscheinen in der App als Changelog.
+
+Wichtig: Updates kommen nur bei Installationen an, die den Updater schon enthalten. Die früher
+gebauten Installer 1.0.0/1.1.0 haben ihn noch nicht – dort einmal von Hand den ersten per
+`release.ps1` veröffentlichten Installer ausführen, danach läuft alles automatisch.
 
 ## Tests
 ```powershell

@@ -1,4 +1,4 @@
-# Lädt FFmpeg (gyan.dev "release essentials") nach third_party\ffmpeg.
+﻿# Lädt FFmpeg (gyan.dev "release essentials") nach third_party\ffmpeg.
 # Die EXEs sind zu groß fürs Git-Repo und werden deshalb hier geholt.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent

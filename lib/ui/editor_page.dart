@@ -11,10 +11,12 @@ import '../exporter.dart';
 import '../media_tools.dart';
 import '../models.dart';
 import '../preview_engine.dart';
+import '../updater.dart';
 import 'export_dialog.dart';
 import 'inspector.dart';
 import 'preview_panel.dart';
 import 'timeline.dart';
+import 'update_dialog.dart';
 
 class EditorPage extends StatefulWidget {
   const EditorPage({super.key});
@@ -32,6 +34,8 @@ class _EditorPageState extends State<EditorPage> {
   String? busyText;
   bool ffmpegOk = true;
   String? projectPath;
+  String appVersion = '';
+  bool _checkingUpdate = false;
 
   static const _videoGroup = XTypeGroup(
     label: 'Videos (GoPro MP4, MOV …)',
@@ -49,6 +53,11 @@ class _EditorPageState extends State<EditorPage> {
     engine = PreviewEngine(project);
     HardwareKeyboard.instance.addHandler(_onKey);
     _checkTools();
+    // Update-Prüfung im Hintergrund, ohne den Start zu verzögern.
+    Updater.currentVersion().then((v) {
+      if (mounted) setState(() => appVersion = v);
+    });
+    Future.delayed(const Duration(seconds: 3), () => checkForUpdates(silent: true));
   }
 
   Future<void> _checkTools() async {
@@ -325,20 +334,111 @@ class _EditorPageState extends State<EditorPage> {
   // Projekt speichern / öffnen
   // ------------------------------------------------------------------
 
-  Future<void> saveProject() async {
-    var path = projectPath;
+  /// Speichert das Projekt; false, wenn abgebrochen oder fehlgeschlagen.
+  Future<bool> saveProject({bool saveAs = false}) async {
+    var path = saveAs ? null : projectPath;
     if (path == null) {
       final loc = await getSaveLocation(
         acceptedTypeGroups: [_projectGroup],
-        suggestedName: 'Projekt.gpcut',
+        suggestedName: projectPath != null ? p.basename(projectPath!) : 'Projekt.gpcut',
       );
-      if (loc == null) return;
+      if (loc == null) return false;
       path = loc.path;
       if (p.extension(path).toLowerCase() != '.gpcut') path = '$path.gpcut';
     }
-    await File(path).writeAsString(project.toJsonString());
+    try {
+      await File(path).writeAsString(project.toJsonString());
+    } catch (e) {
+      _showError('Projekt konnte nicht gespeichert werden', e.toString());
+      return false;
+    }
+    project.markSaved();
     setState(() => projectPath = path);
     _toast('Projekt gespeichert: ${p.basename(path)}');
+    return true;
+  }
+
+  /// Fragt bei ungespeicherten Änderungen nach. true = weitermachen.
+  Future<bool> confirmUnsaved() async {
+    if (!project.isDirty) return true;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Ungespeicherte Änderungen'),
+        content: const Text('Dein Projekt hat ungespeicherte Änderungen. '
+            'Möchtest du es vor dem Update speichern?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('Abbrechen')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'discard'), child: const Text('Nicht speichern')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('Speichern')),
+        ],
+      ),
+    );
+    if (choice == 'discard') return true;
+    if (choice == 'save') return saveProject();
+    return false;
+  }
+
+  // ------------------------------------------------------------------
+  // Updates
+  // ------------------------------------------------------------------
+
+  /// [silent]: beim Start – ohne Internet o. Ä. kein Hinweis.
+  Future<void> checkForUpdates({bool silent = false}) async {
+    if (_checkingUpdate) return;
+    _checkingUpdate = true;
+    try {
+      final release = await Updater.checkForUpdate();
+      if (!mounted) return;
+      if (release == null) {
+        if (!silent) _toast('GoPro Cut ist aktuell (Version $appVersion).');
+        return;
+      }
+      if (silent) {
+        _showUpdateSnack(release);
+      } else {
+        _openUpdateDialog(release);
+      }
+    } catch (_) {
+      if (!silent) _toast('Update-Prüfung nicht möglich – keine Verbindung zu GitHub.');
+    } finally {
+      _checkingUpdate = false;
+    }
+  }
+
+  void _showUpdateSnack(ReleaseInfo r) {
+    final firstLines = r.notes
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('#'))
+        .take(3)
+        .join('\n');
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        behavior: SnackBarBehavior.floating,
+        width: 560,
+        duration: const Duration(seconds: 20),
+        showCloseIcon: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Update auf ${r.tag} verfügbar – jetzt installieren?',
+                style: const TextStyle(fontWeight: FontWeight.w600)),
+            if (firstLines.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(firstLines, maxLines: 3, overflow: TextOverflow.ellipsis),
+            ],
+          ],
+        ),
+        action: SnackBarAction(label: 'Details & Installieren', onPressed: () => _openUpdateDialog(r)),
+      ));
+  }
+
+  void _openUpdateDialog(ReleaseInfo r) {
+    engine.pause();
+    showUpdateDialog(context, r, appVersion, confirmUnsaved: confirmUnsaved);
   }
 
   Future<void> openProject() async {
@@ -645,20 +745,37 @@ class _EditorPageState extends State<EditorPage> {
               _iconBtn(Icons.redo, 'Wiederholen (Strg+Y)', project.canRedo ? project.redo : null),
               const Spacer(),
               PopupMenuButton<String>(
-                tooltip: 'Projekt',
-                icon: const Icon(Icons.save_outlined),
+                tooltip: 'Menü',
+                icon: Badge(
+                  isLabelVisible: project.isDirty,
+                  smallSize: 7,
+                  child: const Icon(Icons.menu_rounded),
+                ),
                 onSelected: (v) {
                   if (v == 'save') saveProject();
-                  if (v == 'saveas') {
-                    projectPath = null;
-                    saveProject();
-                  }
+                  if (v == 'saveas') saveProject(saveAs: true);
                   if (v == 'open') openProject();
+                  if (v == 'update') checkForUpdates();
                 },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'open', child: Text('Projekt öffnen …  (Strg+O)')),
-                  PopupMenuItem(value: 'save', child: Text('Projekt speichern  (Strg+S)')),
-                  PopupMenuItem(value: 'saveas', child: Text('Speichern unter …')),
+                itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'open', child: Text('Projekt öffnen …  (Strg+O)')),
+                  const PopupMenuItem(value: 'save', child: Text('Projekt speichern  (Strg+S)')),
+                  const PopupMenuItem(value: 'saveas', child: Text('Speichern unter …')),
+                  const PopupMenuDivider(),
+                  const PopupMenuItem(
+                    value: 'update',
+                    child: Row(children: [
+                      Icon(Icons.system_update_alt, size: 18),
+                      SizedBox(width: 10),
+                      Text('Nach Updates suchen'),
+                    ]),
+                  ),
+                  PopupMenuItem(
+                    enabled: false,
+                    height: 28,
+                    child: Text('GoPro Cut ${appVersion.isEmpty ? '' : 'Version $appVersion'}',
+                        style: const TextStyle(fontSize: 12)),
+                  ),
                 ],
               ),
               const SizedBox(width: 8),

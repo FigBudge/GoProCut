@@ -301,6 +301,15 @@ class Project extends ChangeNotifier {
 
   /// Wird erhöht, wenn sich Schnitt/Farbe ändern (für die Vorschau).
   int revision = 0;
+  int _savedRevision = 0;
+
+  /// Gibt es Änderungen seit dem letzten Speichern/Öffnen?
+  bool get isDirty => revision != _savedRevision && (clips.isNotEmpty || music != null);
+
+  void markSaved() {
+    _savedRevision = revision;
+    notifyListeners();
+  }
 
   Duration get totalDuration =>
       clips.fold(Duration.zero, (sum, c) => sum + c.length);
@@ -536,6 +545,7 @@ class Project extends ChangeNotifier {
     selectedClipId = null;
     selectedIds.clear();
     changed();
+    markSaved();
   }
 }
 
