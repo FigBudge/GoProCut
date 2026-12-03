@@ -11,10 +11,19 @@ Ein schlanker Videoeditor für GoPro-Aufnahmen (Windows, Flutter + mpv + FFmpeg)
   Reihenfolge per Drag & Drop, Rückgängig mit `Strg+Z`.
 - **Farbe** (optional): Helligkeit, Kontrast, Sättigung, Gamma, Presets, „auf alle Clips anwenden“.
 - **Musik**: eigene Spur, verschiebbar, Lautstärke, Song-Startpunkt, Ausblenden am Ende.
-- **Export**: einzelner Clip, alle Clips einzeln oder der ganze Film mit Musik.
-  H.264/H.265, nutzt automatisch NVIDIA NVENC / Intel QSV / AMD AMF; für Einzelclips auch
-  verlustfrei ohne Neukodierung.
-- Projekte speichern/öffnen (`.gpcut`).
+- **Export**: einzelner Clip, eine Auswahl (Strg+Klick), alle Clips einzeln oder der ganze Film
+  mit Musik – im Quer- oder Hochformat 9:16. H.264/H.265, nutzt automatisch NVIDIA NVENC /
+  Intel QSV / AMD AMF; für Einzelclips auch verlustfrei ohne Neukodierung.
+- Projekte speichern/öffnen (`.gpcut`), automatische Updates über GitHub Releases.
+
+## Installation
+1. Den neuesten Installer herunterladen:
+   **[GoProCut_Setup_*.exe – neueste Version](https://github.com/FigBudge/GoProCut/releases/latest)**
+2. Ausführen – keine Adminrechte nötig, FFmpeg und alles Weitere ist enthalten (Windows 10/11, 64 Bit).
+3. Falls Windows SmartScreen „Der Computer wurde durch Windows geschützt“ anzeigt (der Installer ist
+   nicht signiert): auf **„Weitere Informationen“** → **„Trotzdem ausführen“** klicken.
+
+Neue Versionen meldet GoPro Cut danach beim Start von selbst.
 
 ## Entwickeln
 ```powershell
