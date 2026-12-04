@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import 'app_log.dart';
 import 'models.dart';
 
 /// Ein Abspieler (mpv-Instanz) mit eigener Videotextur.
@@ -47,7 +48,15 @@ class PreviewEngine extends ChangeNotifier {
 
   final Player musicPlayer = Player();
   String? _musicPath;
+  String? _musicClipId;
+  bool _musicLoading = false;
+  double _musicGain = -1;
   DateTime _musicSeekAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Wächter gegen hängende Wiedergabe
+  Timer? _watchdog;
+  Duration _wdPos = Duration.zero;
+  DateTime _wdChanged = DateTime.now();
 
   PreviewMode mode = PreviewMode.timeline;
 
@@ -79,11 +88,69 @@ class PreviewEngine extends ChangeNotifier {
     for (var i = 0; i < decks.length; i++) {
       final idx = i;
       _subs.add(decks[i].player.stream.position.listen((pos) => _onPos(idx, pos)));
+      // Dateiende erreicht (mpv eof-reached) -> nächster Clip
+      _subs.add(decks[i].player.stream.completed.listen((done) {
+        if (done) _onCompleted(idx);
+      }));
+      _subs.add(decks[i].player.stream.error.listen((e) => AppLog.e('preview', 'Deck $idx: $e')));
     }
+    _subs.add(musicPlayer.stream.error.listen((e) => AppLog.e('preview', 'Musik: $e')));
     final mn = musicPlayer.platform as NativePlayer;
     mn.setProperty('vid', 'no');
     mn.setProperty('audio-display', 'no');
     project.addListener(_onProject);
+    _watchdog = Timer.periodic(const Duration(milliseconds: 250), (_) => _checkStall());
+    _ensureMusic();
+  }
+
+  /// Toleranz für "Clip zu Ende": Das letzte Bild liegt ein Bild vor dem
+  /// Dateiende (bei 30 fps 33 ms) – deshalb bildgenau statt fester 15 ms.
+  Duration _endTolerance(Clip c) {
+    final fps = c.info.fps.clamp(10.0, 240.0);
+    // Proxys (.LRV) laufen oft mit 30 fps -> großzügig 1,5 Bilder bei 30 fps
+    final frameUs = (1e6 / (useProxy && c.proxyPath != null ? 30.0 : fps)).round();
+    return Duration(microseconds: (frameUs * 1.5).round() + 5000);
+  }
+
+  void _onCompleted(int deckIdx) {
+    if (deckIdx != active || !playing) return;
+    if (mode == PreviewMode.source) {
+      pause();
+      return;
+    }
+    if (_switching || _seeking) return;
+    AppLog.i('preview', 'Dateiende erreicht (Clip ${currentClip?.name}) -> weiter');
+    _advance();
+  }
+
+  /// Läuft die Wiedergabe, bewegt sich aber nichts mehr, wird eingegriffen.
+  void _checkStall() {
+    if (!playing || mode != PreviewMode.timeline || _switching || _seeking || activeDeck.busy) {
+      _wdChanged = DateTime.now();
+      return;
+    }
+    final pos = activeDeck.player.state.position;
+    final now = DateTime.now();
+    if (pos != _wdPos) {
+      _wdPos = pos;
+      _wdChanged = now;
+      return;
+    }
+    final stuck = now.difference(_wdChanged);
+    if (stuck < const Duration(milliseconds: 600)) return;
+    final c = currentClip;
+    if (c == null) return;
+    final left = c.outPoint - pos;
+    AppLog.w('preview',
+        'Wiedergabe hängt seit ${stuck.inMilliseconds} ms bei ${formatTime(pos, withFrames: true)} '
+        '(Clip ${c.name}, Ende ${formatTime(c.outPoint, withFrames: true)}, Rest ${left.inMilliseconds} ms, '
+        'Deck $active, Quelle ${activeDeck.path})');
+    _wdChanged = now;
+    if (left < const Duration(milliseconds: 500)) {
+      _advance();
+    } else {
+      activeDeck.player.play(); // anstoßen
+    }
   }
 
   Clip? get currentClip {
@@ -116,6 +183,8 @@ class PreviewEngine extends ChangeNotifier {
         await d.player.seek(t);
       }
       await _applyClip(d, c);
+    } catch (e, st) {
+      AppLog.e('preview', 'Laden fehlgeschlagen: ${c.previewPath(useProxy)} @ ${formatTime(t, withFrames: true)}', e, st);
     } finally {
       d.busy = false;
       d.op = null;
@@ -133,20 +202,37 @@ class PreviewEngine extends ChangeNotifier {
     await d.player.setVolume((c.volume * 100).clamp(0, 150).toDouble());
   }
 
+  /// Lädt die erste Musik vorab (damit der Start nicht stockt) bzw. stoppt,
+  /// wenn keine Musik mehr da ist.
   Future<void> _ensureMusic() async {
-    final m = project.music;
-    if (m == null) {
+    if (!project.hasMusic) {
       if (_musicPath != null) {
         _musicPath = null;
+        _musicClipId = null;
         await musicPlayer.stop();
       }
       return;
     }
-    if (_musicPath != m.path) {
-      _musicPath = m.path;
-      await musicPlayer.open(Media(m.path), play: false);
+    if (_musicPath == null && !_musicLoading) {
+      await _openMusic(project.musicClips.first, project.musicClips.first.songStart, play: false);
+    } else if (_musicPath != null && !project.musicClips.any((m) => m.path == _musicPath)) {
+      _musicPath = null;
+      _musicClipId = null;
+      await musicPlayer.stop();
     }
-    await musicPlayer.setVolume((m.volume * 100).clamp(0, 150).toDouble());
+  }
+
+  Future<void> _openMusic(MusicTrack m, Duration at, {required bool play}) async {
+    _musicLoading = true;
+    try {
+      _musicPath = m.path;
+      await musicPlayer.open(Media(m.path, start: at), play: play);
+      _musicSeekAt = DateTime.now();
+    } catch (e, st) {
+      AppLog.e('preview', 'Musik laden fehlgeschlagen: ${m.path}', e, st);
+    } finally {
+      _musicLoading = false;
+    }
   }
 
   // ------------------------------------------------------------------
@@ -269,6 +355,7 @@ class PreviewEngine extends ChangeNotifier {
       }
       final cur = project.clips[_curIdx];
       final n = project.clips[next];
+      AppLog.i('preview', 'Schnitt ${cur.name} -> ${n.name} (${_isContiguous(cur, n) ? 'gleiches Deck' : 'Deckwechsel'})');
       if (_isContiguous(cur, n)) {
         _curIdx = next;
         _curClipId = n.id;
@@ -327,32 +414,44 @@ class PreviewEngine extends ChangeNotifier {
     playhead.value = project.clipStart(_curIdx) + local;
 
     if (playing) {
-      if (pos >= c.outPoint - const Duration(milliseconds: 15)) {
+      if (pos >= c.outPoint - _endTolerance(c)) {
         _advance();
       }
       _syncMusic();
     }
   }
 
+  /// Hält die Musik synchron zur Timeline: richtiges Stück, richtige Stelle,
+  /// Lautstärke inkl. Kurve und Blenden.
   void _syncMusic({bool force = false}) {
-    final m = project.music;
-    if (m == null || _musicPath == null) return;
-    final rel = playhead.value - m.offset;
-    final inRange = rel >= Duration.zero && rel < m.length;
-    final target = m.songStart + rel;
+    if (_musicLoading) return;
+    final ph = playhead.value;
+    final m = project.musicAt(ph);
     final mp = musicPlayer.state;
-    if (!playing || mode != PreviewMode.timeline || !inRange) {
+    if (!playing || mode != PreviewMode.timeline || m == null) {
       if (mp.playing) musicPlayer.pause();
-      if (force && inRange) musicPlayer.seek(target);
+      _musicClipId = null;
+      return;
+    }
+    final target = m.songTimeAt(ph);
+    if (_musicPath != m.path) {
+      _musicClipId = m.id;
+      _openMusic(m, target, play: true);
       return;
     }
     final now = DateTime.now();
     final sinceSeek = now.difference(_musicSeekAt);
     final drift = (mp.position - target).inMilliseconds.abs();
-    if (force || (!mp.playing && sinceSeek.inMilliseconds > 300) ||
+    if (force || _musicClipId != m.id || (!mp.playing && sinceSeek.inMilliseconds > 300) ||
         (drift > 250 && sinceSeek.inMilliseconds > 800)) {
+      _musicClipId = m.id;
       _musicSeekAt = now;
       musicPlayer.seek(target);
+    }
+    final gain = m.gainAt(ph, project.totalDuration);
+    if ((gain - _musicGain).abs() > 0.004) {
+      _musicGain = gain;
+      musicPlayer.setVolume((gain * 100).clamp(0, 150).toDouble());
     }
     if (!mp.playing) musicPlayer.play();
   }
@@ -525,10 +624,34 @@ class PreviewEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Momentaufnahme für Fehlerberichte.
+  String describeState() {
+    String deck(int i) {
+      final s = decks[i].player.state;
+      return 'Deck $i${i == active ? ' (aktiv)' : ''}: ${s.playing ? 'spielt' : 'pausiert'} '
+          '${formatTime(s.position, withFrames: true)}/${formatTime(s.duration, withFrames: true)} '
+          'fertig=${s.completed} Datei=${decks[i].path ?? '-'}';
+    }
+
+    final m = musicPlayer.state;
+    return [
+      'Modus: ${mode.name}, spielt: $playing, Playhead: ${formatTime(playhead.value, withFrames: true)} '
+          '/ ${formatTime(project.totalDuration, withFrames: true)}',
+      'Aktueller Clip: ${currentClip?.name ?? '-'} (Index $_curIdx), Proxy: $useProxy',
+      deck(0),
+      deck(1),
+      'Musik: ${m.playing ? 'spielt' : 'pausiert'} ${formatTime(m.position, withFrames: true)} '
+          'Datei=${_musicPath ?? '-'} Lautstärke=${m.volume.toStringAsFixed(0)}',
+      'Clips: ${project.clips.length}, Musikstücke: ${project.musicClips.length}, '
+          'Musik mitschneiden: ${project.linkMusic}',
+    ].join('\n');
+  }
+
   @override
   void dispose() {
     project.removeListener(_onProject);
     _refreshTimer?.cancel();
+    _watchdog?.cancel();
     for (final s in _subs) {
       s.cancel();
     }

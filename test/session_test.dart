@@ -30,7 +30,7 @@ void main() {
     a.clips[0].outPoint = const Duration(seconds: 7);
     a.clips[1].color = ColorGrade(saturation: 30);
     a.format = OutputFormat.portraitCrop;
-    a.music = MusicTrack(path: r'C:\Musik\song.mp3', duration: const Duration(minutes: 3), volume: 0.5);
+    a.musicClips = [MusicTrack(path: r'C:\Musik\song.mp3', duration: const Duration(minutes: 3), volume: 0.5)];
     a.changed();
     expect(a.isDirty, isTrue);
     final storeA = SessionStore(a, projectPath: () => null, file: file);
@@ -49,7 +49,7 @@ void main() {
     expect(b.clips[0].outPoint, const Duration(seconds: 7));
     expect(b.clips[1].color.saturation, 30);
     expect(b.format, OutputFormat.portraitCrop);
-    expect(b.music?.volume, 0.5);
+    expect(b.musicClips.single.volume, 0.5);
     expect(b.canUndo, isFalse);
   });
 

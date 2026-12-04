@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'app_log.dart';
 import 'media_tools.dart';
 import 'models.dart';
 
@@ -138,13 +139,20 @@ class ExportProcess {
 
   /// Führt FFmpeg aus und meldet laufend Fortschritt und Statistiken.
   Future<void> run(ExportJob job, void Function(ExportStats) onProgress) async {
+    final sw = Stopwatch()..start();
+    AppLog.i('export', 'Start "${job.label}" -> ${job.output} (${job.duration.inMilliseconds} ms Video, '
+        '${job.info?.encoder ?? '-'})${'\n'}  ffmpeg ${job.args.join(' ')}');
     try {
       await _runOnce(job.args, job, onProgress);
+      AppLog.i('export', 'Fertig "${job.label}" in ${sw.elapsedMilliseconds} ms');
     } on ExportCancelled {
+      AppLog.i('export', 'Abgebrochen "${job.label}"');
       rethrow;
     } catch (e) {
+      AppLog.e('export', 'Fehler "${job.label}"', e);
       // Fallback ohne Hardware-Decoding, falls der Treiber Probleme macht.
       if (job.args.contains('-hwaccel') && !cancelled) {
+        AppLog.w('export', 'Neuer Versuch ohne Hardware-Decoding');
         final args = <String>[];
         for (var i = 0; i < job.args.length; i++) {
           if (job.args[i] == '-hwaccel') {
@@ -352,6 +360,53 @@ class Exporter {
         _info(s, w, h, c.info.fps, format, color: !c.color.isNeutral));
   }
 
+  static String _n(double v) => v.toStringAsFixed(4);
+
+  /// FFmpeg-Ausdruck für die Lautstärkekurve eines Musikstücks
+  /// (t = Sekunden ab Beginn des Stücks). null = keine Punkte.
+  /// Gleicher weicher Verlauf wie in der Vorschau: a + (b-a)·(1-cos(π·x))/2.
+  static String? volumeExpression(MusicTrack m) {
+    if (m.points.isEmpty) return null;
+    final pts = [...m.points]..sort((a, b) => a.t.compareTo(b.t));
+    double rel(VolumePoint p) => (p.t - m.songStart).inMicroseconds / 1e6;
+    // von hinten verschachteln: if(lt(t,r0), g0, if(lt(t,r1), seg01, ... gLast))
+    var expr = _n(pts.last.gain);
+    for (var i = pts.length - 2; i >= 0; i--) {
+      final a = pts[i], b = pts[i + 1];
+      final ra = rel(a), rb = rel(b);
+      final seg = rb - ra <= 0
+          ? _n(b.gain)
+          : '${_n(a.gain)}+(${_n(b.gain - a.gain)})*(1-cos(PI*(t-${_n(ra)})/${_n(rb - ra)}))/2';
+      expr = 'if(lt(t,${_n(rb)}),$seg,$expr)';
+    }
+    expr = 'if(lt(t,${_n(rel(pts.first))}),${_n(pts.first.gain)},$expr)';
+    return expr;
+  }
+
+  /// Filterkette für ein Musikstück bis zum fertigen, verzögerten Signal.
+  static String musicFilter(MusicTrack m, Duration filmEnd) {
+    var playLen = filmEnd - m.offset;
+    if (m.length < playLen) playLen = m.length;
+    final b = StringBuffer()
+      ..write('atrim=start=${_sec(m.songStart)}:duration=${_sec(playLen)},asetpts=PTS-STARTPTS,')
+      ..write('aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,')
+      ..write('volume=${m.volume.toStringAsFixed(3)}');
+    final env = volumeExpression(m);
+    if (env != null) b.write(",volume='$env':eval=frame");
+    // Blenden beziehen sich auf die hörbare Länge (endet ggf. mit dem Film)
+    var fi = m.fadeIn, fo = m.fadeOut;
+    if (fi + fo > playLen) {
+      final scale = playLen.inMicroseconds / (fi + fo).inMicroseconds;
+      fi = Duration(microseconds: (fi.inMicroseconds * scale).round());
+      fo = Duration(microseconds: (fo.inMicroseconds * scale).round());
+    }
+    if (fi > Duration.zero) b.write(',afade=t=in:st=0:d=${_sec(fi)}:curve=hsin');
+    if (fo > Duration.zero) b.write(',afade=t=out:st=${_sec(playLen - fo)}:d=${_sec(fo)}:curve=hsin');
+    final delayMs = m.offset.inMilliseconds;
+    if (delayMs > 0) b.write(',adelay=$delayMs:all=1');
+    return b.toString();
+  }
+
   /// Gesamte Timeline (alle Clips hintereinander + Musik) exportieren.
   /// [only] = nur diese Clips (z. B. die Auswahl) zusammenfügen, dann ohne Musik.
   static ExportJob timelineJob(Project p, String output, ExportSettings s, {List<Clip>? only}) {
@@ -365,9 +420,14 @@ class Exporter {
     for (final c in clips) {
       args.addAll(['-hwaccel', 'auto', '-ss', _sec(c.inPoint), '-t', _sec(c.length), '-i', c.path]);
     }
-    final m = only == null ? p.music : null;
-    final useMusic = m != null && m.offset < total;
-    if (useMusic) args.addAll(['-i', m.path]);
+    // Musikstücke, die im Film hörbar sind (bei Auswahl-Export ohne Musik)
+    final music = only == null
+        ? p.musicClips.where((m) => m.offset < total && m.length > Duration.zero).toList()
+        : <MusicTrack>[];
+    final useMusic = music.isNotEmpty;
+    for (final m in music) {
+      args.addAll(['-i', m.path]);
+    }
 
     final f = StringBuffer();
     final concatIn = StringBuffer();
@@ -387,20 +447,14 @@ class Exporter {
     f.write('${concatIn}concat=n=${clips.length}:v=1:a=1[vout][acat];');
 
     if (useMusic) {
-      final mi = clips.length;
-      var playLen = total - m.offset;
-      if (m.length < playLen) playLen = m.length;
-      final delayMs = m.offset.inMilliseconds;
-      f.write('[$mi:a:0]atrim=start=${_sec(m.songStart)}:duration=${_sec(playLen)},asetpts=PTS-STARTPTS,'
-          'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
-          'volume=${m.volume.toStringAsFixed(3)}');
-      if (m.fadeOut && playLen > const Duration(seconds: 4)) {
-        final st = playLen - const Duration(seconds: 3);
-        f.write(',afade=t=out:st=${_sec(st)}:d=3');
+      final mixIn = StringBuffer('[acat]');
+      for (var k = 0; k < music.length; k++) {
+        final m = music[k];
+        final mi = clips.length + k;
+        f.write('[$mi:a:0]${musicFilter(m, total)}[mus$k];');
+        mixIn.write('[mus$k]');
       }
-      if (delayMs > 0) f.write(',adelay=$delayMs:all=1');
-      f.write('[mus];');
-      f.write('[acat][mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]');
+      f.write('${mixIn}amix=inputs=${music.length + 1}:duration=first:dropout_transition=0:normalize=0[aout]');
     } else {
       f.write('[acat]anull[aout]');
     }

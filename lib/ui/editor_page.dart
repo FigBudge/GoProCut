@@ -11,9 +11,11 @@ import 'package:path/path.dart' as p;
 import '../exporter.dart';
 import '../media_tools.dart';
 import '../models.dart';
+import '../app_log.dart';
 import '../preview_engine.dart';
 import '../session.dart';
 import '../updater.dart';
+import 'bug_report_dialog.dart';
 import 'export_dialog.dart';
 import 'inspector.dart';
 import 'preview_panel.dart';
@@ -234,6 +236,16 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void splitAtPlayhead() {
+    // Musikstück ausgewählt -> nur die Musik am Playhead teilen
+    if (project.selection == Selection.music && engine.mode == PreviewMode.timeline) {
+      if (project.splitMusic(engine.playhead.value)) {
+        final m = project.musicAt(engine.playhead.value);
+        if (m != null) project.selectMusic(m.id);
+      } else {
+        _toast('Zum Teilen muss der Playhead innerhalb eines Musikstücks liegen.');
+      }
+      return;
+    }
     final t = _target();
     if (t == null) return;
     final (c, time, idx) = t;
@@ -249,7 +261,8 @@ class _EditorPageState extends State<EditorPage> {
 
   void deleteSelection() {
     if (project.selection == Selection.music) {
-      project.setMusic(null);
+      final m = project.selectedMusic;
+      if (m != null) project.removeMusic(m.id);
     } else if (project.selectedIds.isNotEmpty && project.selection == Selection.clip) {
       if (engine.mode == PreviewMode.source) engine.exitSource();
       project.removeClips({...project.selectedIds});
@@ -280,7 +293,9 @@ class _EditorPageState extends State<EditorPage> {
     final audio = paths
         .where((x) => audioExtensions.contains(p.extension(x).toLowerCase()))
         .toList();
-    if (audio.isNotEmpty) await setMusicFile(audio.first);
+    for (final a in audio) {
+      await addMusicFile(a);
+    }
 
     final videos = Tools.collectVideos(paths);
     if (videos.isEmpty) {
@@ -310,6 +325,8 @@ class _EditorPageState extends State<EditorPage> {
 
     await Future.wait(List.generate(4, (_) => worker()));
     final clips = loaded.whereType<Clip>().toList();
+    AppLog.i('import', '${clips.length} von ${videos.length} Videos importiert'
+        '${errors.isNotEmpty ? ', Fehler: ${errors.join(' | ')}' : ''}');
     project.addClips(clips);
     setState(() => busyText = null);
     if (clips.isNotEmpty) {
@@ -326,22 +343,41 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<void> pickMusic() async {
-    final f = await openFile(acceptedTypeGroups: [_audioGroup]);
-    if (f == null) return;
-    await setMusicFile(f.path);
+    final files = await openFiles(acceptedTypeGroups: [_audioGroup]);
+    for (final f in files) {
+      await addMusicFile(f.path);
+    }
   }
 
-  Future<void> setMusicFile(String path) async {
+  /// Fügt ein Musikstück hinzu – hinter das letzte vorhandene Stück.
+  Future<void> addMusicFile(String path) async {
     try {
       setState(() => busyText = 'Lade Musik …');
       final dur = await Tools.probeAudioDuration(path);
-      project.setMusic(MusicTrack(path: path, duration: dur));
-      project.selectMusic();
+      project.addMusic(MusicTrack(path: path, duration: dur, offset: project.musicEnd));
+      AppLog.i('import', 'Musik hinzugefügt: $path (${formatTime(dur)})');
     } catch (e) {
+      AppLog.e('import', 'Musik konnte nicht geladen werden: $path', e);
       _showError('Musik konnte nicht geladen werden', e.toString());
     } finally {
       if (mounted) setState(() => busyText = null);
     }
+  }
+
+  void openBugReport() {
+    engine.pause();
+    showBugReportDialog(
+      context,
+      projectJson: () => project.clips.isEmpty && !project.hasMusic ? null : project.toJsonString(),
+      sessionJson: () {
+        try {
+          return session.file.existsSync() ? session.file.readAsStringSync() : null;
+        } catch (_) {
+          return null;
+        }
+      },
+      engineState: engine.describeState,
+    );
   }
 
   // ------------------------------------------------------------------
@@ -416,8 +452,10 @@ class _EditorPageState extends State<EditorPage> {
     final s = await session.restoreInto();
     session.start();
     if (s == null || !mounted) return;
+    AppLog.i('session', 'Wiederhergestellt: ${project.clips.length} Clips, ${project.musicClips.length} Musik, '
+        'ungespeichert=${s.dirty}, Projekt=${s.projectPath ?? '-'}');
     setState(() => projectPath = s.projectPath);
-    if (project.clips.isEmpty && project.music == null) return;
+    if (project.clips.isEmpty && !project.hasMusic) return;
     engine.scrubTo(Duration.zero);
     WidgetsBinding.instance.addPostFrameCallback((_) => timelineKey.currentState?.fit());
     final missing = project.clips.where((c) => !File(c.path).existsSync()).length;
@@ -428,6 +466,8 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<AppExitResponse> _onExitRequested() async {
+    AppLog.i('app', 'Beenden angefordert (ungespeichert=${project.isDirty})');
+    AppLog.flush();
     if (_exitConfirmed) return AppExitResponse.exit;
     engine.pause();
     if (project.isDirty) {
@@ -449,7 +489,7 @@ class _EditorPageState extends State<EditorPage> {
     if (!await confirmUnsaved()) return;
     if (engine.mode == PreviewMode.source) await engine.exitSource();
     engine.pause();
-    project.loadJsonString('{"clips": [], "music": null}');
+    project.loadJsonString('{"clips": [], "musicClips": []}');
     setState(() => projectPath = null);
     await session.clear();
     engine.scrubTo(Duration.zero);
@@ -465,6 +505,7 @@ class _EditorPageState extends State<EditorPage> {
     _checkingUpdate = true;
     try {
       final release = await Updater.checkForUpdate();
+      AppLog.i('update', 'Prüfung: ${release == null ? 'aktuell' : 'neu: ${release.tag}'}');
       if (!mounted) return;
       if (release == null) {
         if (!silent) _toast('GoPro Cut ist aktuell (Version $appVersion).');
@@ -475,7 +516,8 @@ class _EditorPageState extends State<EditorPage> {
       } else {
         _openUpdateDialog(release);
       }
-    } catch (_) {
+    } catch (e) {
+      AppLog.w('update', 'Prüfung nicht möglich: $e');
       if (!silent) _toast('Update-Prüfung nicht möglich – keine Verbindung zu GitHub.');
     } finally {
       _checkingUpdate = false;
@@ -847,6 +889,7 @@ class _EditorPageState extends State<EditorPage> {
                   if (v == 'open') openProject();
                   if (v == 'new') newProject();
                   if (v == 'update') checkForUpdates();
+                  if (v == 'bug') openBugReport();
                 },
                 itemBuilder: (_) => [
                   const PopupMenuItem(value: 'new', child: Text('Neues Projekt  (Strg+N)')),
@@ -854,6 +897,14 @@ class _EditorPageState extends State<EditorPage> {
                   const PopupMenuItem(value: 'save', child: Text('Projekt speichern  (Strg+S)')),
                   const PopupMenuItem(value: 'saveas', child: Text('Speichern unter …')),
                   const PopupMenuDivider(),
+                  const PopupMenuItem(
+                    value: 'bug',
+                    child: Row(children: [
+                      Icon(Icons.bug_report_outlined, size: 18),
+                      SizedBox(width: 10),
+                      Text('Fehlerbericht erstellen …'),
+                    ]),
+                  ),
                   const PopupMenuItem(
                     value: 'update',
                     child: Row(children: [

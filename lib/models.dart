@@ -201,62 +201,164 @@ class Clip {
       );
 }
 
+/// Lautstärkepunkt der Musik. [t] ist die Zeit im Song (nicht auf der Timeline),
+/// damit Punkte beim Zuschneiden an ihrer Stelle im Lied bleiben.
+class VolumePoint {
+  Duration t;
+  double gain; // 0..1.5, 1 = unverändert
+  VolumePoint(this.t, this.gain);
+
+  VolumePoint copy() => VolumePoint(t, gain);
+  Map<String, dynamic> toJson() => {'tUs': t.inMicroseconds, 'gain': gain};
+  factory VolumePoint.fromJson(Map<String, dynamic> j) =>
+      VolumePoint(Duration(microseconds: j['tUs']), (j['gain'] ?? 1.0).toDouble());
+}
+
+/// Weicher Übergang 0..1 (wie FFmpegs afade curve=hsin).
+double smoothStep(double x) {
+  final c = x.clamp(0.0, 1.0);
+  return (1 - math.cos(math.pi * c)) / 2;
+}
+
+/// Ein Musikstück auf der Musikspur (zuschneidbar, mehrere pro Projekt möglich).
 class MusicTrack {
+  final String id;
   final String path;
+
+  /// Länge der ganzen Musikdatei.
   final Duration duration;
 
-  /// Wo die Musik auf der Timeline beginnt.
+  /// Wo das Stück auf der Timeline beginnt.
   Duration offset;
 
-  /// Ab welcher Stelle im Song gestartet wird (Intro überspringen).
+  /// Ausschnitt im Song: von [songStart] bis [songEnd].
   Duration songStart;
+  Duration songEnd;
 
-  /// 0..1.5
+  /// Grundlautstärke 0..1.5
   double volume;
 
-  /// Musik am Ende des Videos ausblenden.
-  bool fadeOut;
+  /// Ein- und Ausblenden (0 = aus).
+  Duration fadeIn;
+  Duration fadeOut;
+
+  /// Lautstärkekurve (sortiert nach Zeit im Song).
+  List<VolumePoint> points;
 
   MusicTrack({
+    String? id,
     required this.path,
     required this.duration,
     this.offset = Duration.zero,
     this.songStart = Duration.zero,
+    Duration? songEnd,
     this.volume = 0.8,
-    this.fadeOut = true,
-  });
+    this.fadeIn = Duration.zero,
+    this.fadeOut = Duration.zero,
+    List<VolumePoint>? points,
+  })  : id = id ?? newId(),
+        songEnd = songEnd ?? duration,
+        points = points ?? [];
 
   String get name => p.basename(path);
 
   /// Länge, die auf der Timeline belegt wird.
-  Duration get length => duration - songStart;
+  Duration get length => songEnd - songStart;
+  Duration get end => offset + length;
 
-  MusicTrack copy() => MusicTrack(
+  /// Zeit im Song an einer Timeline-Position.
+  Duration songTimeAt(Duration timeline) => songStart + (timeline - offset);
+
+  bool covers(Duration timeline) => timeline >= offset && timeline < end;
+
+  void sortPoints() => points.sort((a, b) => a.t.compareTo(b.t));
+
+  /// Wert der Lautstärkekurve (ohne Grundlautstärke/Blenden) an einer Song-Zeit.
+  double envelopeAt(Duration songTime) {
+    if (points.isEmpty) return 1.0;
+    if (songTime <= points.first.t) return points.first.gain;
+    if (songTime >= points.last.t) return points.last.gain;
+    for (var i = 0; i < points.length - 1; i++) {
+      final a = points[i], b = points[i + 1];
+      if (songTime < b.t) {
+        final span = (b.t - a.t).inMicroseconds;
+        if (span <= 0) return b.gain;
+        final f = (songTime - a.t).inMicroseconds / span;
+        return a.gain + (b.gain - a.gain) * smoothStep(f);
+      }
+    }
+    return points.last.gain;
+  }
+
+  /// Faktor der Ein-/Ausblendung. [effectiveLength] = hörbare Länge
+  /// (endet ggf. früher, wenn der Film vorher aufhört).
+  double fadeAt(Duration rel, Duration effectiveLength) {
+    var f = 1.0;
+    if (fadeIn > Duration.zero && rel < fadeIn) {
+      f *= smoothStep(rel.inMicroseconds / fadeIn.inMicroseconds);
+    }
+    final outStart = effectiveLength - fadeOut;
+    if (fadeOut > Duration.zero && rel > outStart) {
+      f *= smoothStep((effectiveLength - rel).inMicroseconds / fadeOut.inMicroseconds);
+    }
+    return f;
+  }
+
+  /// Gesamte Lautstärke an einer Timeline-Position (für die Vorschau).
+  double gainAt(Duration timeline, Duration filmEnd) {
+    final rel = timeline - offset;
+    final effEnd = (end < filmEnd ? end : filmEnd) - offset;
+    return volume * envelopeAt(songTimeAt(timeline)) * fadeAt(rel, effEnd);
+  }
+
+  MusicTrack copy({String? id}) => MusicTrack(
+        id: id ?? this.id,
         path: path,
         duration: duration,
         offset: offset,
         songStart: songStart,
+        songEnd: songEnd,
         volume: volume,
+        fadeIn: fadeIn,
         fadeOut: fadeOut,
+        points: points.map((e) => e.copy()).toList(),
       );
 
   Map<String, dynamic> toJson() => {
+        'id': id,
         'path': path,
         'durationUs': duration.inMicroseconds,
         'offsetUs': offset.inMicroseconds,
         'songStartUs': songStart.inMicroseconds,
+        'songEndUs': songEnd.inMicroseconds,
         'volume': volume,
-        'fadeOut': fadeOut,
+        'fadeInUs': fadeIn.inMicroseconds,
+        'fadeOutUs': fadeOut.inMicroseconds,
+        'points': points.map((e) => e.toJson()).toList(),
       };
 
-  factory MusicTrack.fromJson(Map<String, dynamic> j) => MusicTrack(
-        path: j['path'],
-        duration: Duration(microseconds: j['durationUs']),
-        offset: Duration(microseconds: j['offsetUs'] ?? 0),
-        songStart: Duration(microseconds: j['songStartUs'] ?? 0),
-        volume: (j['volume'] ?? 0.8).toDouble(),
-        fadeOut: j['fadeOut'] ?? true,
-      );
+  factory MusicTrack.fromJson(Map<String, dynamic> j) {
+    final dur = Duration(microseconds: j['durationUs']);
+    // Alte Projekte (bis 1.1.3): fadeOut war ein Schalter "am Ende 3 s ausblenden"
+    final fo = j['fadeOutUs'] != null
+        ? Duration(microseconds: j['fadeOutUs'])
+        : (j['fadeOut'] == true ? const Duration(seconds: 3) : Duration.zero);
+    return MusicTrack(
+      id: j['id'],
+      path: j['path'],
+      duration: dur,
+      offset: Duration(microseconds: j['offsetUs'] ?? 0),
+      songStart: Duration(microseconds: j['songStartUs'] ?? 0),
+      songEnd: j['songEndUs'] != null ? Duration(microseconds: j['songEndUs']) : dur,
+      volume: (j['volume'] ?? 0.8).toDouble(),
+      fadeIn: Duration(microseconds: j['fadeInUs'] ?? 0),
+      fadeOut: fo,
+      points: [
+        for (final e in (j['points'] as List? ?? const []))
+          VolumePoint.fromJson(e as Map<String, dynamic>)
+      ]..sort((a, b) => a.t.compareTo(b.t)),
+    );
+  }
 }
 
 enum Selection { none, clip, music }
@@ -281,10 +383,18 @@ class TimelineLocation {
   const TimelineLocation(this.index, this.clipStart, this.sourceTime);
 }
 
-/// Das gesamte Projekt: Clips in Reihenfolge + optionale Musik.
+/// Das gesamte Projekt: Clips in Reihenfolge + Musikstücke auf der Musikspur.
 class Project extends ChangeNotifier {
   List<Clip> clips = [];
-  MusicTrack? music;
+
+  /// Musikstücke, sortiert nach Startzeit, ohne Überlappung.
+  List<MusicTrack> musicClips = [];
+
+  /// "Musik mitschneiden": Teilen/Löschen von Video wirkt auch auf die Musik.
+  bool linkMusic = false;
+
+  /// Ausgewähltes Musikstück.
+  String? selectedMusicId;
 
   OutputFormat format = OutputFormat.landscape;
 
@@ -304,7 +414,38 @@ class Project extends ChangeNotifier {
   int _savedRevision = 0;
 
   /// Gibt es Änderungen seit dem letzten Speichern/Öffnen?
-  bool get isDirty => revision != _savedRevision && (clips.isNotEmpty || music != null);
+  bool get isDirty => revision != _savedRevision && (clips.isNotEmpty || hasMusic);
+
+  bool get hasMusic => musicClips.isNotEmpty;
+
+  MusicTrack? get selectedMusic {
+    if (selection != Selection.music) return null;
+    for (final m in musicClips) {
+      if (m.id == selectedMusicId) return m;
+    }
+    return null;
+  }
+
+  /// Musikstück, das an dieser Timeline-Position läuft.
+  MusicTrack? musicAt(Duration t) {
+    for (final m in musicClips) {
+      if (m.covers(t)) return m;
+    }
+    return null;
+  }
+
+  Duration get musicEnd => musicClips.fold(Duration.zero, (a, m) => m.end > a ? m.end : a);
+
+  void sortMusic() => musicClips.sort((a, b) => a.offset.compareTo(b.offset));
+
+  /// Freier Bereich um ein Musikstück (Ende des vorigen, Start des nächsten).
+  (Duration, Duration?) musicNeighbors(String id) {
+    sortMusic();
+    final i = musicClips.indexWhere((m) => m.id == id);
+    final prevEnd = i > 0 ? musicClips[i - 1].end : Duration.zero;
+    final nextStart = i >= 0 && i < musicClips.length - 1 ? musicClips[i + 1].offset : null;
+    return (prevEnd, nextStart);
+  }
 
   void markSaved() {
     _savedRevision = revision;
@@ -375,7 +516,8 @@ class Project extends ChangeNotifier {
 
   String _snapshot() => jsonEncode({
         'clips': clips.map((c) => c.toJson()).toList(),
-        'music': music?.toJson(),
+        'musicClips': musicClips.map((m) => m.toJson()).toList(),
+        'linkMusic': linkMusic,
         'format': format.name,
       });
 
@@ -384,9 +526,18 @@ class Project extends ChangeNotifier {
     clips = (j['clips'] as List)
         .map((e) => Clip.fromJson(e as Map<String, dynamic>))
         .toList();
-    music = j['music'] == null
-        ? null
-        : MusicTrack.fromJson(j['music'] as Map<String, dynamic>);
+    if (j['musicClips'] is List) {
+      musicClips = [
+        for (final e in j['musicClips'] as List) MusicTrack.fromJson(e as Map<String, dynamic>)
+      ];
+    } else if (j['music'] is Map<String, dynamic>) {
+      // Projekte bis 1.1.3: eine einzelne Musik
+      musicClips = [MusicTrack.fromJson(j['music'] as Map<String, dynamic>)];
+    } else {
+      musicClips = [];
+    }
+    sortMusic();
+    linkMusic = j['linkMusic'] == true;
     format = OutputFormat.values.firstWhere((f) => f.name == j['format'],
         orElse: () => OutputFormat.landscape);
     selectedIds.removeWhere((id) => indexOfId(id) < 0);
@@ -397,8 +548,9 @@ class Project extends ChangeNotifier {
       selection = Selection.none;
       selectedClipId = null;
     }
-    if (selection == Selection.music && music == null) {
-      selection = Selection.none;
+    if (selectedMusicId != null && !musicClips.any((m) => m.id == selectedMusicId)) {
+      selectedMusicId = null;
+      if (selection == Selection.music) selection = Selection.none;
     }
   }
 
@@ -431,6 +583,9 @@ class Project extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Nur neu zeichnen (z. B. während des Ziehens), ohne Änderung zu zählen.
+  void touch() => notifyListeners();
+
   // ---------- Bearbeitung ----------
 
   void addClips(List<Clip> newClips) {
@@ -445,6 +600,18 @@ class Project extends ChangeNotifier {
   void removeClips(Set<String> ids) {
     if (!clips.any((c) => ids.contains(c.id))) return;
     checkpoint();
+    if (linkMusic) {
+      // Von hinten nach vorne, damit die Bereiche gültig bleiben.
+      final ranges = <(Duration, Duration)>[];
+      var t = Duration.zero;
+      for (final c in clips) {
+        if (ids.contains(c.id)) ranges.add((t, t + c.length));
+        t += c.length;
+      }
+      for (final r in ranges.reversed) {
+        cutMusicRange(r.$1, r.$2);
+      }
+    }
     clips.removeWhere((c) => ids.contains(c.id));
     selectedIds.removeAll(ids);
     if (selectedClipId != null && ids.contains(selectedClipId)) {
@@ -470,11 +637,118 @@ class Project extends ChangeNotifier {
     const minLen = Duration(milliseconds: 100);
     if (at - c.inPoint < minLen || c.outPoint - at < minLen) return false;
     checkpoint();
+    if (linkMusic) _splitMusicAt(clipStart(index) + (at - c.inPoint));
     final second = c.copy(id: newId())..inPoint = at;
     c.outPoint = at;
     clips.insert(index + 1, second);
     changed();
     return true;
+  }
+
+  // ---------- Musik ----------
+
+  /// Fügt ein Musikstück hinzu (bei Überlappung hinter das letzte Stück).
+  void addMusic(MusicTrack m) {
+    checkpoint();
+    if (musicClips.any((o) => m.offset < o.end && o.offset < m.end)) {
+      m.offset = musicEnd;
+    }
+    musicClips.add(m);
+    sortMusic();
+    selection = Selection.music;
+    selectedMusicId = m.id;
+    selectedClipId = null;
+    selectedIds.clear();
+    changed();
+  }
+
+  void removeMusic(String id) {
+    if (!musicClips.any((m) => m.id == id)) return;
+    checkpoint();
+    musicClips.removeWhere((m) => m.id == id);
+    if (selectedMusicId == id) {
+      selectedMusicId = null;
+      if (selection == Selection.music) selection = Selection.none;
+    }
+    changed();
+  }
+
+  /// Teilt das Musikstück, das an [t] (Timeline) läuft. Ohne Checkpoint.
+  bool _splitMusicAt(Duration t) {
+    final m = musicAt(t);
+    if (m == null) return false;
+    const minLen = Duration(milliseconds: 200);
+    if (t - m.offset < minLen || m.end - t < minLen) return false;
+    final st = m.songTimeAt(t);
+    final second = m.copy(id: newId())
+      ..offset = t
+      ..songStart = st
+      ..fadeIn = Duration.zero;
+    m.songEnd = st;
+    m.fadeOut = Duration.zero;
+    musicClips.add(second);
+    sortMusic();
+    return true;
+  }
+
+  /// Musik an der Timeline-Position [t] teilen.
+  bool splitMusic(Duration t) {
+    final m = musicAt(t);
+    if (m == null) return false;
+    const minLen = Duration(milliseconds: 200);
+    if (t - m.offset < minLen || m.end - t < minLen) return false;
+    checkpoint();
+    _splitMusicAt(t);
+    changed();
+    return true;
+  }
+
+  /// Entfernt den Timeline-Bereich [a, b) aus der Musik und rückt alles
+  /// Spätere nach (für "Musik mitschneiden" beim Löschen von Video).
+  void cutMusicRange(Duration a, Duration b) {
+    if (b <= a) return;
+    final gap = b - a;
+    final result = <MusicTrack>[];
+    for (final m in musicClips) {
+      final s = m.offset, e = m.end;
+      if (e <= a) {
+        result.add(m); // davor
+      } else if (s >= b) {
+        result.add(m..offset = s - gap); // dahinter: nachrücken
+      } else if (s >= a && e <= b) {
+        // komplett im gelöschten Bereich -> weg
+      } else if (s < a && e > b) {
+        // überspannt den Bereich -> zwei Teile
+        final right = m.copy(id: newId())
+          ..songStart = m.songTimeAt(b)
+          ..offset = a
+          ..fadeIn = Duration.zero;
+        m.songEnd = m.songTimeAt(a);
+        m.fadeOut = Duration.zero;
+        result..add(m)..add(right);
+      } else if (s < a) {
+        // ragt hinein -> hinten kürzen
+        m.songEnd = m.songTimeAt(a);
+        result.add(m);
+      } else {
+        // beginnt im Bereich -> vorne kürzen und nachrücken
+        m.songStart = m.songTimeAt(b);
+        m.offset = a;
+        result.add(m);
+      }
+    }
+    musicClips = result..sort((x, y) => x.offset.compareTo(y.offset));
+    if (selectedMusicId != null && !musicClips.any((m) => m.id == selectedMusicId)) {
+      selectedMusicId = null;
+      if (selection == Selection.music) selection = Selection.none;
+    }
+  }
+
+  void setLinkMusic(bool v) {
+    if (linkMusic == v) return;
+    checkpoint();
+    linkMusic = v;
+    changed();
   }
 
   void setIn(Clip c, Duration t) {
@@ -489,15 +763,9 @@ class Project extends ChangeNotifier {
     changed();
   }
 
-  void setMusic(MusicTrack? m) {
-    checkpoint();
-    music = m;
-    if (m == null && selection == Selection.music) selection = Selection.none;
-    changed();
-  }
-
   void selectClip(String? id) {
     selection = id == null ? Selection.none : Selection.clip;
+    selectedMusicId = null;
     selectedClipId = id;
     selectedIds
       ..clear()
@@ -528,8 +796,10 @@ class Project extends ChangeNotifier {
     notifyListeners();
   }
 
-  void selectMusic() {
-    selection = music == null ? Selection.none : Selection.music;
+  void selectMusic(String? id) {
+    final ok = id != null && musicClips.any((m) => m.id == id);
+    selection = ok ? Selection.music : Selection.none;
+    selectedMusicId = ok ? id : null;
     selectedClipId = null;
     selectedIds.clear();
     notifyListeners();
@@ -546,9 +816,10 @@ class Project extends ChangeNotifier {
 
   String toJsonString() => const JsonEncoder.withIndent('  ').convert({
         'app': 'GoPro Cut',
-        'version': 1,
+        'version': 2,
         'clips': clips.map((c) => c.toJson()).toList(),
-        'music': music?.toJson(),
+        'musicClips': musicClips.map((m) => m.toJson()).toList(),
+        'linkMusic': linkMusic,
         'format': format.name,
       });
 

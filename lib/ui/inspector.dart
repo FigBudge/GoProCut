@@ -43,9 +43,14 @@ class Inspector extends StatelessWidget {
                 engine: engine,
                 onExport: () => onExportClip(clip),
                 onDelete: onDelete);
-          } else if (project.selection == Selection.music && project.music != null) {
+          } else if (project.selectedMusic != null) {
             child = _MusicInspector(
-                music: project.music!, project: project, onReplace: onPickMusic, onDelete: onDelete);
+                key: ValueKey(project.selectedMusic!.id),
+                music: project.selectedMusic!,
+                project: project,
+                engine: engine,
+                onAdd: onPickMusic,
+                onDelete: onDelete);
           } else {
             child = _Overview(project: project, onPickMusic: onPickMusic);
           }
@@ -435,22 +440,39 @@ class _MultiInspector extends StatelessWidget {
 class _MusicInspector extends StatelessWidget {
   final MusicTrack music;
   final Project project;
-  final VoidCallback onReplace;
+  final PreviewEngine engine;
+  final VoidCallback onAdd;
   final VoidCallback onDelete;
 
   const _MusicInspector({
+    super.key,
     required this.music,
     required this.project,
-    required this.onReplace,
+    required this.engine,
+    required this.onAdd,
     required this.onDelete,
   });
+
+  String _secs(double v) => '${v.toStringAsFixed(1).replaceAll('.', ',')} s';
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final total = project.totalDuration;
-    final maxOffset = (total.inMilliseconds / 1000.0).clamp(1.0, double.infinity);
-    final maxSongStart = ((music.duration.inMilliseconds - 1000) / 1000.0).clamp(1.0, double.infinity);
+    final m = music;
+    final (prevEnd, nextStart) = project.musicNeighbors(m.id);
+    final lenS = m.length.inMilliseconds / 1000.0;
+    final maxFade = (lenS / 2).clamp(0.5, 15.0);
+    // Startposition: zwischen vorigem Stück und nächstem Stück
+    final minOff = prevEnd.inMilliseconds / 1000.0;
+    final maxOffD = nextStart != null
+        ? (nextStart - m.length)
+        : (project.totalDuration > Duration.zero ? project.totalDuration : m.offset + const Duration(seconds: 60));
+    final maxOff = maxOffD.inMilliseconds / 1000.0;
+    // Ausschnitt im Song verschieben (Länge bleibt)
+    final maxShift = (m.duration - m.length).inMilliseconds / 1000.0;
+    final ph = engine.playhead.value;
+    final canSplit = m.covers(ph) && ph - m.offset > const Duration(milliseconds: 200) && m.end - ph > const Duration(milliseconds: 200);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -458,79 +480,125 @@ class _MusicInspector extends StatelessWidget {
           Icon(Icons.music_note_rounded, color: Colors.purple.shade200),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(music.name,
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                overflow: TextOverflow.ellipsis),
+            child: Text(m.name,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
           ),
         ]),
         const SizedBox(height: 4),
-        Text('Länge ${formatTime(music.duration)} · Film ${formatTime(total)}',
+        Text('Im Song ${formatTime(m.songStart)} – ${formatTime(m.songEnd)} · Länge ${formatTime(m.length)} '
+            '(Song ${formatTime(m.duration)})',
             style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
-        _sectionTitle(context, 'Musik'),
+        _sectionTitle(context, 'Lautstärke'),
         LabeledSlider(
           label: 'Lautstärke',
-          value: music.volume * 100,
+          value: m.volume * 100,
           min: 0,
           max: 150,
           resetValue: 80,
           format: (v) => v == 0 ? 'stumm' : '${v.round()} %',
           onStart: project.checkpoint,
           onChanged: (v) {
-            music.volume = v / 100;
+            m.volume = v / 100;
             project.changed();
           },
         ),
         LabeledSlider(
-          label: 'Startet im Film bei',
-          value: music.offset.inMilliseconds / 1000.0,
+          label: 'Einblenden',
+          value: (m.fadeIn.inMilliseconds / 1000.0).clamp(0, maxFade),
           min: 0,
-          max: maxOffset,
-          format: (v) => formatTime(Duration(milliseconds: (v * 1000).round())),
+          max: maxFade,
+          format: (v) => v < 0.05 ? 'aus' : _secs(v),
           onStart: project.checkpoint,
           onChanged: (v) {
-            music.offset = Duration(milliseconds: (v * 1000).round());
+            m.fadeIn = Duration(milliseconds: (v * 1000).round());
             project.changed();
           },
         ),
         LabeledSlider(
-          label: 'Song beginnt ab',
-          value: music.songStart.inMilliseconds / 1000.0,
+          label: 'Ausblenden',
+          value: (m.fadeOut.inMilliseconds / 1000.0).clamp(0, maxFade),
           min: 0,
-          max: maxSongStart,
-          format: (v) => formatTime(Duration(milliseconds: (v * 1000).round())),
+          max: maxFade,
+          format: (v) => v < 0.05 ? 'aus' : _secs(v),
           onStart: project.checkpoint,
           onChanged: (v) {
-            music.songStart = Duration(milliseconds: (v * 1000).round());
+            m.fadeOut = Duration(milliseconds: (v * 1000).round());
             project.changed();
           },
         ),
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          value: music.fadeOut,
-          onChanged: (v) {
-            project.checkpoint();
-            music.fadeOut = v ?? true;
-            project.changed();
-          },
-          title: const Text('Am Ende ausblenden (3 s)'),
-          controlAffinity: ListTileControlAffinity.leading,
-        ),
-        const SizedBox(height: 4),
-        Text('Tipp: Die Musik lässt sich in der Timeline auch mit der Maus verschieben. '
-            'Den Originalton der Clips regelst du pro Clip.',
+        Row(children: [
+          Expanded(
+            child: Text(
+              m.points.isEmpty
+                  ? 'Lautstärkekurve: keine Punkte'
+                  : 'Lautstärkekurve: ${m.points.length} Punkt${m.points.length == 1 ? '' : 'e'}',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+          if (m.points.isNotEmpty)
+            TextButton(
+              onPressed: () {
+                project.checkpoint();
+                m.points.clear();
+                project.changed();
+              },
+              child: const Text('Zurücksetzen'),
+            ),
+        ]),
+        Text('Doppelklick auf die Musik in der Timeline setzt einen Punkt (Höhe = Lautstärke). '
+            'Punkte ziehen zum Verschieben, Doppelklick auf einen Punkt entfernt ihn. '
+            'Die weißen Griffe an den oberen Ecken stellen das Ein-/Ausblenden ein.',
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+        _sectionTitle(context, 'Position & Ausschnitt'),
+        if (maxOff > minOff)
+          LabeledSlider(
+            label: 'Startet im Film bei',
+            value: (m.offset.inMilliseconds / 1000.0).clamp(minOff, maxOff),
+            min: minOff,
+            max: maxOff,
+            resetValue: minOff,
+            format: (v) => formatTime(Duration(milliseconds: (v * 1000).round())),
+            onStart: project.checkpoint,
+            onChanged: (v) {
+              m.offset = Duration(milliseconds: (v * 1000).round());
+              project.changed();
+            },
+          ),
+        if (maxShift > 0.1)
+          LabeledSlider(
+            label: 'Stelle im Song',
+            value: (m.songStart.inMilliseconds / 1000.0).clamp(0, maxShift),
+            min: 0,
+            max: maxShift,
+            format: (v) => 'ab ${formatTime(Duration(milliseconds: (v * 1000).round()))}',
+            onStart: project.checkpoint,
+            onChanged: (v) {
+              final len = m.length;
+              m.songStart = Duration(milliseconds: (v * 1000).round());
+              m.songEnd = m.songStart + len;
+              project.changed();
+            },
+          ),
+        Text('Zuschneiden: Ränder des Musikstücks in der Timeline ziehen.',
             style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
         const Divider(height: 28),
         OutlinedButton.icon(
-          onPressed: onReplace,
-          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-          label: const Text('Andere Musik wählen'),
+          onPressed: canSplit ? () => project.splitMusic(engine.playhead.value) : null,
+          icon: const Icon(Icons.content_cut_rounded, size: 18),
+          label: const Text('Am Playhead teilen (S)'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: onAdd,
+          icon: const Icon(Icons.add, size: 18),
+          label: const Text('Weitere Musik hinzufügen'),
         ),
         const SizedBox(height: 8),
         TextButton.icon(
           onPressed: onDelete,
           style: TextButton.styleFrom(foregroundColor: cs.error),
           icon: const Icon(Icons.delete_outline_rounded, size: 18),
-          label: const Text('Musik entfernen'),
+          label: const Text('Musikstück entfernen (Entf)'),
         ),
       ],
     );
@@ -564,7 +632,7 @@ class _Overview extends StatelessWidget {
         const SizedBox(height: 6),
         Text('${project.clips.length} Clip(s) · ${formatTime(project.totalDuration)}',
             style: TextStyle(color: cs.onSurfaceVariant)),
-        if (project.music == null) ...[
+        if (!project.hasMusic) ...[
           const SizedBox(height: 12),
           OutlinedButton.icon(
             onPressed: onPickMusic,

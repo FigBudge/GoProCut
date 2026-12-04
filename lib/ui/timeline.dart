@@ -15,7 +15,7 @@ const double _rulerH = 24;
 const double _videoTop = _rulerH + 8;
 const double _videoH = 72;
 const double _musicTop = _videoTop + _videoH + 10;
-const double _musicH = 44;
+const double _musicH = 60;
 const double _contentH = _musicTop + _musicH + 10;
 const double _edge = 8; // Greifbreite der Schnittkanten
 
@@ -47,12 +47,26 @@ class ThumbCache extends ChangeNotifier {
   }
 }
 
-enum _HitKind { ruler, empty, clipBody, trimIn, trimOut, music }
+enum _HitKind {
+  ruler,
+  empty,
+  clipBody,
+  trimIn,
+  trimOut,
+  musicBody,
+  musicTrimIn,
+  musicTrimOut,
+  musicFadeIn,
+  musicFadeOut,
+  musicPoint,
+}
 
 class _Hit {
   final _HitKind kind;
   final int index;
-  const _Hit(this.kind, [this.index = -1]);
+  final String? musicId;
+  final int point;
+  const _Hit(this.kind, [this.index = -1, this.musicId, this.point = -1]);
 }
 
 class _Drag {
@@ -61,7 +75,15 @@ class _Drag {
   final double startX;
   final Duration origIn, origOut, origOffset;
   double curX;
+  double curY = 0;
   int insertIndex;
+  // Musik
+  final String? musicId;
+  final int point;
+  Duration origSongStart = Duration.zero;
+  Duration origSongEnd = Duration.zero;
+  Duration origFade = Duration.zero;
+  Duration origPointT = Duration.zero;
   _Drag({
     required this.kind,
     required this.index,
@@ -69,9 +91,25 @@ class _Drag {
     this.origIn = Duration.zero,
     this.origOut = Duration.zero,
     this.origOffset = Duration.zero,
+    this.musicId,
+    this.point = -1,
   })  : curX = startX,
         insertIndex = index;
 }
+
+// Lautstärkekurve: 0 .. 150 % über die Höhe der Musikspur
+const double _envTop = _musicTop + 6;
+const double _envBottom = _musicTop + _musicH - 6;
+double _gainToY(double g) => _envBottom - (g.clamp(0.0, 1.5) / 1.5) * (_envBottom - _envTop);
+double _yToGain(double y) {
+  var g = ((_envBottom - y) / (_envBottom - _envTop) * 1.5).clamp(0.0, 1.5);
+  if ((g - 1.0).abs() < 0.04) g = 1.0; // bei 100 % einrasten
+  return g;
+}
+
+/// Hörbares Ende eines Musikstücks (endet mit dem Film, falls früher).
+Duration _effEnd(MusicTrack m, Duration filmEnd) =>
+    (filmEnd > m.offset && filmEnd < m.end) ? filmEnd : m.end;
 
 class TimelineView extends StatefulWidget {
   final Project project;
@@ -101,6 +139,7 @@ class TimelineViewState extends State<TimelineView> {
   Offset? _downPos;
   DateTime _lastTap = DateTime.fromMillisecondsSinceEpoch(0);
   String? _lastTapClip;
+  Offset _lastTapPos = Offset.zero;
   MouseCursor cursor = SystemMouseCursors.basic;
 
   Project get project => widget.project;
@@ -124,10 +163,18 @@ class TimelineViewState extends State<TimelineView> {
   Duration _t(double x) =>
       Duration(microseconds: (math.max(0, x - _leftPad) / pps * 1e6).round());
 
+  Duration get _filmEnd => project.totalDuration > Duration.zero ? project.totalDuration : project.musicEnd;
+
+  MusicTrack? _musicById(String? id) {
+    for (final m in project.musicClips) {
+      if (m.id == id) return m;
+    }
+    return null;
+  }
+
   double get _contentW {
     var end = project.totalDuration;
-    final m = project.music;
-    if (m != null && m.offset + m.length > end) end = m.offset + m.length;
+    if (project.musicEnd > end) end = project.musicEnd;
     return math.max(viewportW, _x(end) + 30 * pps.clamp(2, 30) + 60);
   }
 
@@ -183,10 +230,32 @@ class TimelineViewState extends State<TimelineView> {
         start += c.length;
       }
     }
-    final m = project.music;
-    if (m != null && y >= _musicTop && y <= _musicTop + _musicH) {
-      final x0 = _x(m.offset), x1 = _x(m.offset + m.length);
-      if (x >= x0 && x <= x1) return const _Hit(_HitKind.music);
+    if (y >= _musicTop - 4 && y <= _musicTop + _musicH) {
+      for (final m in project.musicClips) {
+        final x0 = _x(m.offset), x1 = _x(m.end);
+        if (x < x0 - 6 || x > x1 + 6) continue;
+        // 1. Lautstärkepunkte
+        for (var i = 0; i < m.points.length; i++) {
+          final pt = m.points[i];
+          if (pt.t < m.songStart || pt.t > m.songEnd) continue;
+          final px = _x(m.offset + (pt.t - m.songStart)), py = _gainToY(pt.gain);
+          if ((px - x).abs() <= 7 && (py - y).abs() <= 7) return _Hit(_HitKind.musicPoint, -1, m.id, i);
+        }
+        // 2. Blenden-Griffe oben an den Ecken
+        final effX1 = _x(_effEnd(m, _filmEnd));
+        final fiX = x0 + m.fadeIn.inMicroseconds / 1e6 * pps;
+        final foX = effX1 - m.fadeOut.inMicroseconds / 1e6 * pps;
+        if (y <= _musicTop + 12) {
+          if ((x - fiX).abs() <= 7) return _Hit(_HitKind.musicFadeIn, -1, m.id);
+          if ((x - foX).abs() <= 7) return _Hit(_HitKind.musicFadeOut, -1, m.id);
+        }
+        if (x < x0 || x > x1) continue;
+        // 3. Ränder zum Zuschneiden
+        final e = math.min(_edge, (x1 - x0) / 3);
+        if (x - x0 < e) return _Hit(_HitKind.musicTrimIn, -1, m.id);
+        if (x1 - x < e) return _Hit(_HitKind.musicTrimOut, -1, m.id);
+        return _Hit(_HitKind.musicBody, -1, m.id);
+      }
     }
     return const _Hit(_HitKind.empty);
   }
@@ -209,8 +278,15 @@ class TimelineViewState extends State<TimelineView> {
   void _onHover(PointerHoverEvent e) {
     final h = _hit(e.localPosition);
     final c = switch (h.kind) {
-      _HitKind.trimIn || _HitKind.trimOut => SystemMouseCursors.resizeLeftRight,
-      _HitKind.clipBody || _HitKind.music => SystemMouseCursors.grab,
+      _HitKind.trimIn ||
+      _HitKind.trimOut ||
+      _HitKind.musicTrimIn ||
+      _HitKind.musicTrimOut ||
+      _HitKind.musicFadeIn ||
+      _HitKind.musicFadeOut =>
+        SystemMouseCursors.resizeLeftRight,
+      _HitKind.musicPoint => SystemMouseCursors.move,
+      _HitKind.clipBody || _HitKind.musicBody => SystemMouseCursors.grab,
       _ => SystemMouseCursors.basic,
     };
     if (c != cursor) setState(() => cursor = c);
@@ -244,8 +320,36 @@ class TimelineViewState extends State<TimelineView> {
         } else if (h.kind == _HitKind.clipBody) {
           engine.scrubTo(_t(d.localPosition.dx));
         }
-      case _HitKind.music:
-        project.selectMusic();
+      case _HitKind.musicBody:
+      case _HitKind.musicPoint:
+      case _HitKind.musicTrimIn:
+      case _HitKind.musicTrimOut:
+      case _HitKind.musicFadeIn:
+      case _HitKind.musicFadeOut:
+        final m = _musicById(h.musicId);
+        if (m == null) return;
+        final now = DateTime.now();
+        final isDouble = _lastTapClip == 'm:${m.id}' &&
+            now.difference(_lastTap) < const Duration(milliseconds: 350) &&
+            (_lastTapPos - d.localPosition).distance < 8;
+        _lastTap = now;
+        _lastTapClip = 'm:${m.id}';
+        _lastTapPos = d.localPosition;
+        project.selectMusic(m.id);
+        if (!isDouble) return;
+        if (h.kind == _HitKind.musicPoint) {
+          // Doppelklick auf Punkt: entfernen
+          project.checkpoint();
+          m.points.removeAt(h.point);
+          project.changed();
+        } else if (h.kind == _HitKind.musicBody) {
+          // Doppelklick: Lautstärkepunkt setzen (Höhe = Lautstärke)
+          project.checkpoint();
+          final songT = m.songTimeAt(_t(d.localPosition.dx));
+          m.points.add(VolumePoint(songT, _yToGain(d.localPosition.dy)));
+          m.sortPoints();
+          project.changed();
+        }
     }
   }
 
@@ -270,13 +374,79 @@ class TimelineViewState extends State<TimelineView> {
         }
         drag = _Drag(kind: _HitKind.clipBody, index: h.index, startX: pos.dx);
         setState(() => cursor = SystemMouseCursors.grabbing);
-      case _HitKind.music:
+      case _HitKind.musicBody:
+      case _HitKind.musicTrimIn:
+      case _HitKind.musicTrimOut:
+      case _HitKind.musicFadeIn:
+      case _HitKind.musicFadeOut:
+      case _HitKind.musicPoint:
+        final m = _musicById(h.musicId);
+        if (m == null) return;
         project.checkpoint();
-        project.selectMusic();
-        drag = _Drag(
-            kind: _HitKind.music, index: -1, startX: pos.dx, origOffset: project.music!.offset);
-        setState(() => cursor = SystemMouseCursors.grabbing);
+        project.selectMusic(m.id);
+        final dr = _Drag(kind: h.kind, index: -1, startX: pos.dx, origOffset: m.offset, musicId: m.id, point: h.point)
+          ..curY = pos.dy
+          ..origSongStart = m.songStart
+          ..origSongEnd = m.songEnd
+          ..origFade = h.kind == _HitKind.musicFadeOut ? m.fadeOut : m.fadeIn;
+        if (h.point >= 0) dr.origPointT = m.points[h.point].t;
+        drag = dr;
+        if (h.kind == _HitKind.musicBody) setState(() => cursor = SystemMouseCursors.grabbing);
     }
+  }
+
+  /// Musik-Bearbeitung beim Ziehen (Verschieben, Zuschneiden, Blenden, Kurvenpunkte).
+  void _dragMusic(_Drag dr, Duration dt, double y) {
+    final m = _musicById(dr.musicId);
+    if (m == null) return;
+    final (prevEnd, nextStart) = project.musicNeighbors(m.id);
+    const minLen = Duration(milliseconds: 500);
+    Duration clampD(Duration v, Duration lo, Duration hi) => v < lo ? lo : (v > hi ? hi : v);
+    switch (dr.kind) {
+      case _HitKind.musicBody:
+        var off = dr.origOffset + dt;
+        final maxOff = nextStart == null ? null : nextStart - m.length;
+        // an Filmanfang, Nachbarn und Playhead einrasten
+        for (final snap in [Duration.zero, prevEnd, engine.playhead.value, if (maxOff != null) maxOff]) {
+          if ((off - snap).inMicroseconds.abs() / 1e6 * pps < 8) off = snap;
+        }
+        if (off < prevEnd) off = prevEnd;
+        if (maxOff != null && off > maxOff) off = maxOff < prevEnd ? prevEnd : maxOff;
+        m.offset = off;
+      case _HitKind.musicTrimIn:
+        // linker Rand: Song-Start und Position verschieben sich gemeinsam
+        var d = dt;
+        final lo = -[dr.origSongStart, dr.origOffset - prevEnd].reduce((a, b) => a < b ? a : b);
+        final hi = dr.origSongEnd - minLen - dr.origSongStart;
+        d = clampD(d, lo, hi);
+        m.songStart = dr.origSongStart + d;
+        m.offset = dr.origOffset + d;
+      case _HitKind.musicTrimOut:
+        var end = dr.origSongEnd + dt;
+        var hi = m.duration;
+        if (nextStart != null) {
+          final room = m.songStart + (nextStart - m.offset);
+          if (room < hi) hi = room;
+        }
+        m.songEnd = clampD(end, m.songStart + minLen, hi);
+      case _HitKind.musicFadeIn:
+        final eff = _effEnd(m, _filmEnd) - m.offset;
+        m.fadeIn = clampD(dr.origFade + dt, Duration.zero, eff - m.fadeOut);
+      case _HitKind.musicFadeOut:
+        final eff = _effEnd(m, _filmEnd) - m.offset;
+        m.fadeOut = clampD(dr.origFade - dt, Duration.zero, eff - m.fadeIn);
+      case _HitKind.musicPoint:
+        if (dr.point < 0 || dr.point >= m.points.length) return;
+        final pt = m.points[dr.point];
+        final lo = dr.point > 0 ? m.points[dr.point - 1].t : m.songStart;
+        final hi = dr.point < m.points.length - 1 ? m.points[dr.point + 1].t : m.songEnd;
+        pt.t = clampD(dr.origPointT + dt, lo, hi);
+        pt.gain = _yToGain(y);
+      default:
+        break;
+    }
+    project.touch();
+    setState(() {});
   }
 
   void _onPanUpdate(DragUpdateDetails d) {
@@ -301,13 +471,14 @@ class TimelineViewState extends State<TimelineView> {
       case _HitKind.clipBody:
         setState(() => dr.insertIndex = _insertIndexAt(dr.curX));
         _autoScroll(d.globalPosition);
-      case _HitKind.music:
-        var off = dr.origOffset + dt;
-        if (off < Duration.zero) off = Duration.zero;
-        // Am Filmanfang einrasten
-        if (off.inMilliseconds.abs() * pps / 1000 < 8) off = Duration.zero;
-        project.music!.offset = off;
-        setState(() {});
+      case _HitKind.musicBody:
+      case _HitKind.musicTrimIn:
+      case _HitKind.musicTrimOut:
+      case _HitKind.musicFadeIn:
+      case _HitKind.musicFadeOut:
+      case _HitKind.musicPoint:
+        dr.curY = d.localPosition.dy;
+        _dragMusic(dr, dt, d.localPosition.dy);
       default:
         break;
     }
@@ -343,7 +514,14 @@ class TimelineViewState extends State<TimelineView> {
           project.moveClip(dr.index, to);
           engine.scrubTo(project.clipStart(project.indexOfId(id)));
         }
-      case _HitKind.music:
+      case _HitKind.musicBody:
+      case _HitKind.musicTrimIn:
+      case _HitKind.musicTrimOut:
+      case _HitKind.musicFadeIn:
+      case _HitKind.musicFadeOut:
+      case _HitKind.musicPoint:
+        project.sortMusic();
+        _musicById(dr.musicId)?.sortPoints();
         project.changed();
       default:
         break;
@@ -480,7 +658,21 @@ class TimelineViewState extends State<TimelineView> {
             TextButton.icon(
               onPressed: widget.onAddMusic,
               icon: const Icon(Icons.music_note_outlined, size: 16),
-              label: Text(project.music == null ? 'Musik' : 'Musik ändern'),
+              label: Text(project.hasMusic ? 'Musik hinzufügen' : 'Musik'),
+            ),
+            const SizedBox(width: 6),
+            Tooltip(
+              message: 'An: Teilen (S) und Löschen von Video wirkt auch auf die Musik darunter –\n'
+                  'gelöschte Stellen werden aus der Musik mit herausgeschnitten.\n'
+                  'Aus: Die Musik läuft unabhängig vom Videoschnitt weiter.',
+              child: FilterChip(
+                avatar: Icon(project.linkMusic ? Icons.link : Icons.link_off, size: 16),
+                label: const Text('Musik mitschneiden'),
+                selected: project.linkMusic,
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                onSelected: project.setLinkMusic,
+              ),
             ),
             const Spacer(),
             IconButton(
@@ -595,6 +787,7 @@ class _TracksPainter extends CustomPainter {
   }) : super(repaint: Listenable.merge([project, thumbs, scroll]));
 
   double _x(Duration t) => _leftPad + t.inMicroseconds / 1e6 * pps;
+  Duration _t(double x) => Duration(microseconds: (math.max(0, x - _leftPad) / pps * 1e6).round());
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -726,38 +919,148 @@ class _TracksPainter extends CustomPainter {
     }
   }
 
+  Duration get _filmEnd => project.totalDuration > Duration.zero ? project.totalDuration : project.musicEnd;
+
   void _paintMusic(Canvas canvas, double visL, double visR) {
-    final m = project.music;
-    if (m == null) {
+    if (!project.hasMusic) {
       _text(canvas, 'Musik hierher ziehen oder oben auf „Musik“ klicken',
           Offset(visL + 16, _musicTop + _musicH / 2 - 8), textColor.withValues(alpha: 0.7), 12, viewportW - 32);
       return;
     }
-    final x0 = _x(m.offset), x1 = _x(m.offset + m.length);
-    final r = Rect.fromLTRB(x0, _musicTop, x1, _musicTop + _musicH);
+    for (final m in project.musicClips) {
+      final x0 = _x(m.offset), x1 = _x(m.end);
+      if (x1 < visL - 10 || x0 > visR + 10) continue;
+      _paintMusicClip(canvas, m, x0, x1, visL, visR);
+    }
+  }
+
+  void _paintMusicClip(Canvas canvas, MusicTrack m, double x0, double x1, double visL, double visR) {
+    final r = Rect.fromLTRB(x0 + 1, _musicTop, x1 - 1, _musicTop + _musicH);
+    if (r.width < 1) return;
     final rr = RRect.fromRectAndRadius(r, const Radius.circular(5));
-    final selected = project.selection == Selection.music;
+    final selected = project.selection == Selection.music && project.selectedMusicId == m.id;
+    final filmEnd = _filmEnd;
+    final eff = _effEnd(m, filmEnd);
+    final effX = _x(eff);
+
     canvas.save();
     canvas.clipRRect(rr);
-    canvas.drawRect(r, Paint()..color = _musicColor.withValues(alpha: 0.55));
+    canvas.drawRect(r, Paint()..color = _musicColor.withValues(alpha: selected ? 0.62 : 0.48));
+
+    // Blenden als abgedunkelte Rampen
+    final fadePaint = Paint()..color = const Color(0x66000000);
+    if (m.fadeIn > Duration.zero) {
+      final fx = x0 + m.fadeIn.inMicroseconds / 1e6 * pps;
+      canvas.drawPath(
+          Path()
+            ..moveTo(x0, r.top)
+            ..lineTo(fx, r.top)
+            ..lineTo(x0, r.bottom)
+            ..close(),
+          fadePaint);
+    }
+    if (m.fadeOut > Duration.zero) {
+      final fx = effX - m.fadeOut.inMicroseconds / 1e6 * pps;
+      canvas.drawPath(
+          Path()
+            ..moveTo(fx, r.top)
+            ..lineTo(effX, r.top)
+            ..lineTo(effX, r.bottom)
+            ..close(),
+          fadePaint);
+    }
     // Teil hinter dem Filmende abdunkeln (wird nicht exportiert)
     final endX = _x(project.totalDuration);
-    if (endX < r.right) {
+    if (project.totalDuration > Duration.zero && endX < r.right) {
       canvas.drawRect(Rect.fromLTRB(math.max(endX, r.left), r.top, r.right, r.bottom),
           Paint()..color = const Color(0xAA000000));
     }
+
+    // 100-%-Linie als Orientierung
+    final y100 = _gainToY(1.0);
+    canvas.drawLine(Offset(math.max(x0, visL), y100), Offset(math.min(x1, visR), y100),
+        Paint()
+          ..color = const Color(0x22FFFFFF)
+          ..strokeWidth = 1);
+
+    // Lautstärkekurve (Kurvenpunkte × Blenden)
+    final curve = Path();
+    var first = true;
+    final from = math.max(x0, visL - 4), to = math.min(x1, visR + 4);
+    for (var x = from; x <= to; x += 3) {
+      final t = _t(x);
+      final rel = t - m.offset;
+      final g = m.envelopeAt(m.songTimeAt(t)) * m.fadeAt(rel, eff - m.offset);
+      final y = _gainToY(g);
+      if (first) {
+        curve.moveTo(x, y);
+        first = false;
+      } else {
+        curve.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(
+        curve,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..color = const Color(0xFFFFD54F));
+
     final textLeft = math.max(r.left + 6, visL + 6);
-    _text(canvas, '♪  ${m.name}', Offset(textLeft, r.top + 6), Colors.white, 11,
-        math.max(0, math.min(r.right, visR) - textLeft - 6));
-    _text(canvas, 'Lautstärke ${(m.volume * 100).round()} %', Offset(textLeft, r.top + 24),
-        Colors.white60, 10, math.max(0, math.min(r.right, visR) - textLeft - 6));
+    final textW = math.max(0.0, math.min(r.right, visR) - textLeft - 6);
+    _text(canvas, '♪  ${m.name}', Offset(textLeft, r.top + 3), Colors.white, 11, textW);
+    _text(canvas, '${formatTime(m.length)} · ${(m.volume * 100).round()} %', Offset(textLeft, r.bottom - 15),
+        Colors.white60, 10, textW);
     canvas.restore();
+
+    // Kurvenpunkte
+    for (var i = 0; i < m.points.length; i++) {
+      final pt = m.points[i];
+      if (pt.t < m.songStart || pt.t > m.songEnd) continue;
+      final px = _x(m.offset + (pt.t - m.songStart));
+      if (px < visL - 8 || px > visR + 8) continue;
+      final py = _gainToY(pt.gain);
+      final active = drag != null && drag!.musicId == m.id && drag!.point == i;
+      canvas.drawCircle(Offset(px, py), active ? 5.5 : 4.5, Paint()..color = const Color(0xFFFFD54F));
+      canvas.drawCircle(
+          Offset(px, py),
+          active ? 5.5 : 4.5,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2
+            ..color = Colors.black87);
+      if (active) {
+        _text(canvas, '${(pt.gain * 100).round()} %', Offset(px + 8, py - 16), Colors.white, 11, 60);
+      }
+    }
+
+    // Blenden-Griffe
+    final handle = Paint()..color = Colors.white;
+    final fiX = x0 + m.fadeIn.inMicroseconds / 1e6 * pps;
+    final foX = effX - m.fadeOut.inMicroseconds / 1e6 * pps;
+    for (final hx in [fiX, foX]) {
+      canvas.drawRect(Rect.fromCenter(center: Offset(hx, r.top + 4), width: 8, height: 8), handle);
+    }
+    final dr = drag;
+    if (dr != null && dr.musicId == m.id && (dr.kind == _HitKind.musicFadeIn || dr.kind == _HitKind.musicFadeOut)) {
+      final secs = (dr.kind == _HitKind.musicFadeIn ? m.fadeIn : m.fadeOut).inMilliseconds / 1000;
+      final hx = dr.kind == _HitKind.musicFadeIn ? fiX : foX;
+      _text(canvas, '${dr.kind == _HitKind.musicFadeIn ? 'Einblenden' : 'Ausblenden'} '
+          '${secs.toStringAsFixed(1).replaceAll('.', ',')} s', Offset(hx + 8, r.top + 12), Colors.white, 11, 140);
+    }
+
     canvas.drawRRect(
         rr,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = selected ? 2 : 1
           ..color = selected ? Colors.white : const Color(0x55FFFFFF));
+    if (selected && r.width > 20) {
+      final h = Paint()..color = Colors.white;
+      canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(r.left, r.top + 14, 3, r.height - 28), const Radius.circular(2)), h);
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(Rect.fromLTWH(r.right - 3, r.top + 14, 3, r.height - 28), const Radius.circular(2)), h);
+    }
   }
 
   void _text(Canvas canvas, String s, Offset at, Color color, double size, double maxW) {

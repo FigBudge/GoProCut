@@ -57,7 +57,7 @@ class SessionStore {
   /// Sofort sichern (z. B. vor dem Beenden).
   Future<void> save() async {
     _timer?.cancel();
-    final hasContent = project.clips.isNotEmpty || project.music != null;
+    final hasContent = project.clips.isNotEmpty || project.hasMusic;
     if (!hasContent && projectPath() == null) {
       await clear();
       return;

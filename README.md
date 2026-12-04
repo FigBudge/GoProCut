@@ -10,7 +10,11 @@ Ein schlanker Videoeditor für GoPro-Aufnahmen (Windows, Flutter + mpv + FFmpeg)
 - **Schneiden**: Anfang/Ende mit `I`/`O`, Ränder in der Timeline ziehen, Teilen mit `S`,
   Reihenfolge per Drag & Drop, Rückgängig mit `Strg+Z`.
 - **Farbe** (optional): Helligkeit, Kontrast, Sättigung, Gamma, Presets, „auf alle Clips anwenden“.
-- **Musik**: eigene Spur, verschiebbar, Lautstärke, Song-Startpunkt, Ausblenden am Ende.
+- **Musik**: eigene Spur mit beliebig vielen Stücken – verschieben, Ränder ziehen zum Zuschneiden,
+  am Playhead teilen (`S`), Ein-/Ausblenden über die Griffe an den oberen Ecken.
+  **Lautstärkekurve**: Doppelklick auf die Musik setzt einen Punkt (Höhe = Lautstärke), Punkte
+  ziehen, Doppelklick auf einen Punkt entfernt ihn – z. B. vor dem Drop leiser, dann hoch.
+  **„Musik mitschneiden“**: Teilen und Löschen von Video wirkt auch auf die Musik darunter.
 - **Export**: einzelner Clip, eine Auswahl (Strg+Klick), alle Clips einzeln oder der ganze Film
   mit Musik – im Quer- oder Hochformat 9:16. H.264/H.265, nutzt automatisch NVIDIA NVENC /
   Intel QSV / AMD AMF; für Einzelclips auch verlustfrei ohne Neukodierung.
@@ -18,6 +22,9 @@ Ein schlanker Videoeditor für GoPro-Aufnahmen (Windows, Flutter + mpv + FFmpeg)
 - **Nichts geht verloren**: Der Bearbeitungsstand wird laufend automatisch gesichert
   (`%APPDATA%\GoProCut\session.json`) und beim nächsten Start wiederhergestellt – auch nach
   einem Absturz oder Update. Beim Schließen mit ungespeicherten Änderungen fragt GoPro Cut nach.
+- **Fehlerbericht**: Menü (☰) → „Fehlerbericht erstellen …“ packt Beschreibung, Protokoll
+  (`%APPDATA%\GoProCut\logs`), System-Infos und optional den Projektstand in eine ZIP auf dem
+  Desktop – die kann man dem Entwickler schicken oder an ein GitHub-Issue hängen.
 
 ## Installation
 1. Den neuesten Installer herunterladen:
@@ -78,3 +85,9 @@ gebauten Installer 1.0.0/1.1.0 haben ihn noch nicht – dort einmal von Hand den
 ```powershell
 $env:GOPRO_TEST_MEDIA = "<Ordner mit Testvideos>"; flutter test
 ```
+Integrationstests in der echten App (echte mpv-Player; jede Datei einzeln starten):
+```powershell
+flutter test integration_test\playback_test.dart -d windows --dart-define=MEDIA=<Ordner mit Testvideos>
+flutter test integration_test\music_preview_test.dart -d windows --dart-define=MEDIA=<Ordner mit Testvideos>
+```
+Der Testordner braucht `GX010042.MP4`, `GX020042.MP4`, `GL010042.LRV` und `song.mp3`.

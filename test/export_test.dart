@@ -36,7 +36,7 @@ void main() {
     expect(proj.selectedClips.length, 2);
     proj.undo();
     expect(proj.clips.length, 4);
-    proj.selectMusic();
+    proj.selectMusic(null);
     expect(proj.selectedClips, isEmpty);
   });
 
@@ -143,11 +143,11 @@ void main() {
         ..inPoint = const Duration(seconds: 1)
         ..outPoint = const Duration(seconds: 5);
       proj.clips[2].color = ColorGrade(brightness: 10);
-      proj.music = MusicTrack(
+      proj.musicClips = [MusicTrack(
           path: p.join(media!, 'song.mp3'),
           duration: const Duration(seconds: 40),
           offset: const Duration(seconds: 2),
-          songStart: const Duration(seconds: 3));
+          songStart: const Duration(seconds: 3))];
       final o = p.join(out.path, 'film.mp4');
       final total = proj.totalDuration.inMilliseconds / 1000;
       await ExportProcess().run(
@@ -187,7 +187,7 @@ void main() {
 
     test('Auswahl als ein Video', () async {
       final proj = Project()..clips = [for (final c in clips) c.copy()];
-      proj.music = MusicTrack(path: p.join(media!, 'song.mp3'), duration: const Duration(seconds: 40));
+      proj.musicClips = [MusicTrack(path: p.join(media!, 'song.mp3'), duration: const Duration(seconds: 40))];
       proj.selectClip(proj.clips[2].id);
       proj.toggleClip(proj.clips[1].id);
       final sel = proj.selectedClips;
@@ -197,6 +197,56 @@ void main() {
       final info = await Tools.probe(o);
       expect(info.duration.inMilliseconds / 1000, closeTo(20, 0.2));
       expect(info.width, 1920);
+    });
+
+    test('Musik: Einblenden, Lautstärkekurve und zweites Stück kommen im Export an', () async {
+      final proj = Project()
+        ..clips = [
+          clips[1].copy(id: 'v')
+            ..outPoint = const Duration(seconds: 8)
+            ..volume = 0, // Videoton stumm -> nur Musik messen
+        ];
+      final song = p.join(media!, 'song.mp3');
+      proj.musicClips = [
+        MusicTrack(
+            path: song,
+            duration: const Duration(seconds: 40),
+            songEnd: const Duration(seconds: 6),
+            volume: 1.0,
+            fadeIn: const Duration(seconds: 1),
+            points: [
+              VolumePoint(const Duration(seconds: 3), 1.0),
+              VolumePoint(const Duration(seconds: 4), 0.0),
+            ]),
+        MusicTrack(
+            path: song,
+            duration: const Duration(seconds: 40),
+            offset: const Duration(seconds: 6),
+            songStart: const Duration(seconds: 10),
+            songEnd: const Duration(seconds: 12),
+            volume: 1.0),
+      ];
+      final o = p.join(out.path, 'musik.mp4');
+      await ExportProcess().run(Exporter.timelineJob(proj, o, ExportSettings()), (_) {});
+
+      Future<double> meanDb(double from, double len) async {
+        final r = await Process.run(Tools.ffmpeg, [
+          '-hide_banner', '-ss', '$from', '-t', '$len', '-i', o, '-vn', '-af', 'volumedetect', '-f', 'null', '-',
+        ]);
+        final m = RegExp(r'mean_volume:\s*(-?[\d.]+|-inf) dB').firstMatch(r.stderr as String);
+        final v = m?.group(1);
+        return v == null || v == '-inf' ? -200 : double.parse(v);
+      }
+
+      final fadeStart = await meanDb(0.0, 0.3);
+      final full = await meanDb(1.5, 1.0);
+      final afterCurve = await meanDb(4.5, 1.0);
+      final second = await meanDb(6.5, 1.0);
+      print('Pegel: Einblenden $fadeStart dB, voll $full dB, nach Kurve $afterCurve dB, 2. Stück $second dB');
+      expect(full, greaterThan(-40)); // Musik hörbar (Testton ist ein leiser Sinus, ca. -30 dB)
+      expect(fadeStart, lessThan(full - 6)); // Einblenden leiser
+      expect(afterCurve, lessThan(-60)); // Kurve auf 0 % -> still
+      expect(second, closeTo(full, 1.5)); // zweites Stück wieder voll
     });
 
     test('Abbrechen', () async {
