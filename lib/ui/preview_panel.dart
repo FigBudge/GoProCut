@@ -169,6 +169,11 @@ class PreviewPanel extends StatelessWidget {
             icon: const Icon(Icons.skip_previous_rounded),
           ),
           IconButton(
+            tooltip: '10 Sekunden zurück (Strg+←)',
+            onPressed: empty ? null : () => engine.skip(const Duration(seconds: -10)),
+            icon: const Icon(Icons.replay_10_rounded),
+          ),
+          IconButton(
             tooltip: 'Ein Bild zurück (←, Umschalt+← = 10 Bilder)',
             onPressed: empty ? null : () => engine.step(-1),
             icon: const Icon(Icons.chevron_left_rounded),
@@ -183,6 +188,11 @@ class PreviewPanel extends StatelessWidget {
             tooltip: 'Ein Bild vor (→)',
             onPressed: empty ? null : () => engine.step(1),
             icon: const Icon(Icons.chevron_right_rounded),
+          ),
+          IconButton(
+            tooltip: '10 Sekunden vor (Strg+→)',
+            onPressed: empty ? null : () => engine.skip(const Duration(seconds: 10)),
+            icon: const Icon(Icons.forward_10_rounded),
           ),
           IconButton(
             tooltip: 'Zum Ende (Ende)',

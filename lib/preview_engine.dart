@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path/path.dart' as p;
 
 import 'app_log.dart';
 import 'models.dart';
@@ -179,6 +180,9 @@ class PreviewEngine extends ChangeNotifier {
       if (d.path != path) {
         d.path = path;
         await d.player.open(Media(path, start: t), play: false);
+        // open() kehrt zurück, bevor mpv die Datei geladen hat. Ein direkt
+        // folgender Seek ginge sonst verloren -> warten, bis sie wirklich da ist.
+        await _waitLoaded(d, path);
       } else {
         await d.player.seek(t);
       }
@@ -190,6 +194,19 @@ class PreviewEngine extends ChangeNotifier {
       d.op = null;
       completer.complete();
     }
+  }
+
+  Future<void> _waitLoaded(Deck d, String path) async {
+    final want = p.basename(path).toLowerCase();
+    final sw = Stopwatch()..start();
+    while (sw.elapsed < const Duration(seconds: 3)) {
+      final cur = await d.native.getProperty('path');
+      final pos = await d.native.getProperty('time-pos');
+      final curName = p.basename(Uri.decodeFull(cur.replaceAll('\\', '/'))).toLowerCase();
+      if (curName == want && double.tryParse(pos) != null) return;
+      await Future.delayed(const Duration(milliseconds: 15));
+    }
+    AppLog.w('preview', 'Datei nach 3 s noch nicht geladen: $path');
   }
 
   Future<void> _applyClip(Deck d, Clip c) async {
@@ -507,6 +524,19 @@ class PreviewEngine extends ChangeNotifier {
       scrubTo(playhead.value + dt);
     } else {
       seekSource(sourcePos.value + dt);
+    }
+  }
+
+  /// Um eine feste Zeit springen (z. B. ±10 s). Die Wiedergabe läuft dabei weiter.
+  void skip(Duration delta) {
+    if (mode == PreviewMode.timeline) {
+      if (project.clips.isEmpty) return;
+      // Beim schnellen Wiederholen vom Ziel des letzten Sprungs aus rechnen
+      final base = _pendingSeek ?? playhead.value;
+      scrubTo(base + delta);
+    } else {
+      final base = _pendingSourceSeek ?? sourcePos.value;
+      seekSource(base + delta);
     }
   }
 

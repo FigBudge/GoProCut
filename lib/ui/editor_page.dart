@@ -102,6 +102,15 @@ class _EditorPageState extends State<EditorPage> {
     final repeat = e is KeyRepeatEvent;
 
     if (ctrl) {
+      // Strg+← / Strg+→: 10 Sekunden springen (gedrückt halten = mehrfach)
+      if (k == LogicalKeyboardKey.arrowLeft) {
+        engine.skip(const Duration(seconds: -10));
+        return true;
+      }
+      if (k == LogicalKeyboardKey.arrowRight) {
+        engine.skip(const Duration(seconds: 10));
+        return true;
+      }
       if (repeat) return false;
       if (k == LogicalKeyboardKey.keyZ) {
         shift ? project.redo() : project.undo();

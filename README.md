@@ -9,6 +9,8 @@ Ein schlanker Videoeditor für GoPro-Aufnahmen (Windows, Flutter + mpv + FFmpeg)
   für die Vorschau genutzt (Schalter „Proxy“), der Export nutzt immer die Originale.
 - **Schneiden**: Anfang/Ende mit `I`/`O`, Ränder in der Timeline ziehen, Teilen mit `S`,
   Reihenfolge per Drag & Drop, Rückgängig mit `Strg+Z`.
+- **Navigieren**: `←`/`→` Bild für Bild (`Umschalt` = 10 Bilder), `Strg+←`/`Strg+→` 10 Sekunden
+  springen (auch während der Wiedergabe, gedrückt halten = mehrfach), `Pos1`/`Ende`.
 - **Farbe** (optional): Helligkeit, Kontrast, Sättigung, Gamma, Presets, „auf alle Clips anwenden“.
 - **Musik**: eigene Spur mit beliebig vielen Stücken – verschieben, Ränder ziehen zum Zuschneiden,
   am Playhead teilen (`S`), Ein-/Ausblenden über die Griffe an den oberen Ecken.

@@ -4,6 +4,7 @@
 //   flutter test integration_test\playback_test.dart -d windows --dart-define=MEDIA=<Testordner>
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gopro_cut/app_log.dart';
 import 'package:gopro_cut/media_tools.dart';
 import 'package:gopro_cut/models.dart';
 import 'package:gopro_cut/preview_engine.dart';
@@ -108,6 +109,39 @@ void main() {
     expect(engine.playhead.value, greaterThanOrEqualTo(total - const Duration(milliseconds: 200)),
         reason: 'Wiedergabe ist vor dem Ende stehen geblieben');
     expect(maxStall, lessThan(const Duration(milliseconds: 700)), reason: 'Bild hing bei $stallAt');
+
+    // 10-Sekunden-Sprünge (Strg+← / Strg+→)
+    AppLog.recent.clear();
+    engine.scrubTo(Duration.zero);
+    await tester.pump(const Duration(milliseconds: 500));
+    engine.skip(const Duration(seconds: 10));
+    await tester.pump(const Duration(milliseconds: 600));
+    final afterFwd = engine.playhead.value;
+    engine.skip(const Duration(seconds: 10)); // über das Ende hinaus -> Ende
+    await tester.pump(const Duration(milliseconds: 600));
+    final atEnd = engine.playhead.value;
+    engine.skip(const Duration(seconds: -10));
+    engine.skip(const Duration(seconds: -10)); // schnell hintereinander -> Anfang
+    await tester.pump(const Duration(milliseconds: 600));
+    final atStart = engine.playhead.value;
+    // Sprung während der Wiedergabe: läuft weiter
+    await engine.play();
+    await tester.pump(const Duration(milliseconds: 300));
+    engine.skip(const Duration(seconds: 10));
+    await tester.pump(const Duration(milliseconds: 800));
+    final whilePlaying = engine.playhead.value;
+    final stillPlaying = engine.playing && engine.activeDeck.player.state.playing;
+    // ignore: avoid_print
+    print('PROTOKOLL:\n${AppLog.recent.join('\n')}');
+    // ignore: avoid_print
+    print('SPRUNG: +10 ->${formatTime(afterFwd, withFrames: true)}, +10 -> ${formatTime(atEnd, withFrames: true)}, '
+        '-10 -10 -> ${formatTime(atStart, withFrames: true)}, beim Abspielen +10 -> '
+        '${formatTime(whilePlaying, withFrames: true)} (spielt weiter: $stillPlaying, Clip ${engine.currentClip?.id})');
+    expect((afterFwd - const Duration(seconds: 10)).inMilliseconds.abs(), lessThan(50));
+    expect(atEnd, total);
+    expect(atStart, Duration.zero);
+    expect(whilePlaying.inMilliseconds, inInclusiveRange(10500, 11800));
+    expect(stillPlaying, isTrue);
     engine.pause();
     engine.dispose();
   });

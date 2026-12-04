@@ -616,6 +616,7 @@ class _Overview extends StatelessWidget {
     final tips = const [
       ('Leertaste', 'Abspielen / Pause'),
       ('← →', 'Bild für Bild'),
+      ('Strg+← →', '10 Sekunden springen'),
       ('I / O', 'Anfang / Ende setzen'),
       ('S', 'Clip teilen'),
       ('Entf', 'Clip entfernen'),
