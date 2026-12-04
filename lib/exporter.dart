@@ -26,12 +26,103 @@ class ExportSettings {
   });
 }
 
+/// Technische Eckdaten eines Exports (für die Anzeige).
+class ExportInfo {
+  final String codec; // "H.264", "H.265", "Original (Stream-Copy)"
+  final String encoder; // "NVIDIA NVENC", "Prozessor (x264)" …
+  final bool gpu;
+  final int width;
+  final int height;
+  final double fps;
+  final String format; // Quer / Hoch 9:16 …
+  final int clips;
+  final bool music;
+  final bool color;
+
+  const ExportInfo({
+    required this.codec,
+    required this.encoder,
+    required this.gpu,
+    required this.width,
+    required this.height,
+    required this.fps,
+    required this.format,
+    this.clips = 1,
+    this.music = false,
+    this.color = false,
+  });
+
+  String get resolutionLabel {
+    final short = width < height ? width : height;
+    final name = switch (short) {
+      >= 2160 => '4K',
+      >= 1440 => '2.7K',
+      >= 1080 => 'Full HD',
+      >= 720 => 'HD',
+      _ => 'SD',
+    };
+    return '$width×$height · $name';
+  }
+
+  String get fpsLabel => '${fps.toStringAsFixed(fps % 1 == 0 ? 0 : 2)} fps';
+}
+
 class ExportJob {
   final String label;
   final String output;
   final List<String> args;
   final Duration duration;
-  ExportJob(this.label, this.output, this.args, this.duration);
+  final ExportInfo? info;
+  ExportJob(this.label, this.output, this.args, this.duration, [this.info]);
+}
+
+/// Live-Werte aus FFmpegs -progress-Ausgabe.
+class ExportStats {
+  double progress = 0; // 0..1
+  int frame = 0;
+  double fps = 0; // verarbeitete Bilder pro Sekunde
+  double speed = 0; // Vielfaches der Echtzeit
+  double bitrateKbps = 0;
+  int sizeBytes = 0;
+  Duration outTime = Duration.zero;
+  bool done = false;
+
+  /// Geschätzte Endgröße der Datei.
+  int? get estimatedSize => progress > 0.04 && sizeBytes > 0 ? (sizeBytes / progress).round() : null;
+
+  /// Parst eine Zeile; true am Ende eines Blocks (dann lohnt ein Update der UI).
+  bool parseLine(String line, Duration total) {
+    final i = line.indexOf('=');
+    if (i <= 0) return false;
+    final key = line.substring(0, i).trim();
+    final value = line.substring(i + 1).trim();
+    switch (key) {
+      case 'frame':
+        frame = int.tryParse(value) ?? frame;
+      case 'fps':
+        fps = double.tryParse(value) ?? fps;
+      case 'bitrate':
+        bitrateKbps = double.tryParse(value.replaceAll('kbits/s', '')) ?? bitrateKbps;
+      case 'total_size':
+        sizeBytes = int.tryParse(value) ?? sizeBytes;
+      case 'out_time_us':
+      case 'out_time_ms': // beide in Mikrosekunden
+        final us = int.tryParse(value);
+        if (us != null && us >= 0) {
+          outTime = Duration(microseconds: us);
+          if (total.inMicroseconds > 0) progress = (us / total.inMicroseconds).clamp(0.0, 1.0);
+        }
+      case 'speed':
+        speed = double.tryParse(value.replaceAll('x', '')) ?? speed;
+      case 'progress':
+        if (value == 'end') {
+          done = true;
+          progress = 1;
+        }
+        return true;
+    }
+    return false;
+  }
 }
 
 class ExportCancelled implements Exception {}
@@ -45,8 +136,8 @@ class ExportProcess {
     _proc?.kill();
   }
 
-  /// Führt FFmpeg aus und meldet den Fortschritt (0..1).
-  Future<void> run(ExportJob job, void Function(double) onProgress) async {
+  /// Führt FFmpeg aus und meldet laufend Fortschritt und Statistiken.
+  Future<void> run(ExportJob job, void Function(ExportStats) onProgress) async {
     try {
       await _runOnce(job.args, job, onProgress);
     } on ExportCancelled {
@@ -70,23 +161,18 @@ class ExportProcess {
   }
 
   Future<void> _runOnce(
-      List<String> args, ExportJob job, void Function(double) onProgress) async {
+      List<String> args, ExportJob job, void Function(ExportStats) onProgress) async {
     if (cancelled) throw ExportCancelled();
     final proc = await Process.start(Tools.ffmpeg, args);
     _proc = proc;
     final errTail = <String>[];
-    final totalUs = job.duration.inMicroseconds;
+    final stats = ExportStats();
 
     final outSub = proc.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .listen((line) {
-      if (line.startsWith('out_time_us=') || line.startsWith('out_time_ms=')) {
-        final v = int.tryParse(line.split('=').last.trim());
-        if (v != null && totalUs > 0) onProgress((v / totalUs).clamp(0.0, 1.0));
-      } else if (line.startsWith('progress=end')) {
-        onProgress(1.0);
-      }
+      if (stats.parseLine(line, job.duration)) onProgress(stats);
     });
     final errSub = proc.stderr
         .transform(utf8.decoder)
@@ -154,6 +240,32 @@ class Exporter {
 
   static const _audioEnc = ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000'];
 
+  /// Lesbarer Name eines FFmpeg-Encoders.
+  static String encoderName(String enc) {
+    if (enc.endsWith('_nvenc')) return 'NVIDIA NVENC';
+    if (enc.endsWith('_qsv')) return 'Intel Quick Sync';
+    if (enc.endsWith('_amf')) return 'AMD AMF';
+    if (enc == 'libx265') return 'Prozessor (x265)';
+    return 'Prozessor (x264)';
+  }
+
+  static ExportInfo _info(ExportSettings s, int w, int h, double fps, OutputFormat f,
+      {int clips = 1, bool music = false, bool color = false}) {
+    final enc = _encoder(s);
+    return ExportInfo(
+      codec: s.codec == VideoCodec.hevc ? 'H.265 / HEVC' : 'H.264 / AVC',
+      encoder: encoderName(enc),
+      gpu: !enc.startsWith('lib'),
+      width: w,
+      height: h,
+      fps: fps,
+      format: f.label,
+      clips: clips,
+      music: music,
+      color: color,
+    );
+  }
+
   static int _even(int v) => v.isEven ? v : v + 1;
 
   /// Ausgabeauflösung je nach Format (Quer: wie der erste Clip).
@@ -201,7 +313,20 @@ class Exporter {
         '-movflags', '+faststart',
         output,
       ]);
-      return ExportJob(c.name, output, args, c.length);
+      return ExportJob(
+          c.name,
+          output,
+          args,
+          c.length,
+          ExportInfo(
+            codec: 'Original (${c.info.codec.toUpperCase()})',
+            encoder: 'Stream-Copy, verlustfrei',
+            gpu: false,
+            width: c.info.width,
+            height: c.info.height,
+            fps: c.info.fps,
+            format: OutputFormat.landscape.label,
+          ));
     }
     args.addAll(['-hwaccel', 'auto', '-ss', _sec(c.inPoint), '-i', c.path, '-t', _sec(c.length)]);
     if (format.isPortrait) {
@@ -222,7 +347,9 @@ class Exporter {
     args.addAll(_videoEncArgs(s));
     args.addAll(_audioEnc);
     args.addAll(['-movflags', '+faststart', output]);
-    return ExportJob(c.name, output, args, c.length);
+    final (w, h) = format.isPortrait ? outputSize(format, c.info) : (c.info.width, c.info.height);
+    return ExportJob(c.name, output, args, c.length,
+        _info(s, w, h, c.info.fps, format, color: !c.color.isNeutral));
   }
 
   /// Gesamte Timeline (alle Clips hintereinander + Musik) exportieren.
@@ -282,6 +409,8 @@ class Exporter {
     args.addAll(_videoEncArgs(s));
     args.addAll(_audioEnc);
     args.addAll(['-t', _sec(total), '-movflags', '+faststart', output]);
-    return ExportJob(only == null ? 'Film' : 'Auswahl', output, args, total);
+    return ExportJob(only == null ? 'Film' : 'Auswahl', output, args, total,
+        _info(s, w, h, first.fps, p.format,
+            clips: clips.length, music: useMusic, color: clips.any((c) => !c.color.isNeutral)));
   }
 }

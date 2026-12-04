@@ -40,6 +40,33 @@ void main() {
     expect(proj.selectedClips, isEmpty);
   });
 
+  test('FFmpeg-Fortschritt parsen', () {
+    final s = ExportStats();
+    const total = Duration(seconds: 10);
+    final block = [
+      'frame=300', 'fps=148.5', 'stream_0_0_q=19.0', 'bitrate=24321.4kbits/s',
+      'total_size=15204352', 'out_time_us=5000000', 'out_time=00:00:05.000000',
+      'dup_frames=0', 'drop_frames=0', 'speed=2.47x',
+    ];
+    for (final l in block) {
+      expect(s.parseLine(l, total), isFalse);
+    }
+    expect(s.parseLine('progress=continue', total), isTrue);
+    expect(s.progress, 0.5);
+    expect(s.frame, 300);
+    expect(s.fps, 148.5);
+    expect(s.bitrateKbps, closeTo(24321.4, 0.01));
+    expect(s.speed, 2.47);
+    expect(s.estimatedSize, 15204352 * 2);
+    // N/A-Werte am Anfang dürfen nichts kaputt machen
+    s.parseLine('bitrate=N/A', total);
+    s.parseLine('speed=N/A', total);
+    expect(s.speed, 2.47);
+    s.parseLine('progress=end', total);
+    expect(s.done, isTrue);
+    expect(s.progress, 1.0);
+  });
+
   test('Farbfilter', () {
     expect(ColorGrade().toFfmpegFilter(), isNull);
     expect(ColorGrade(contrast: 20).toFfmpegFilter(), contains('contrast=1.200'));
@@ -77,10 +104,30 @@ void main() {
         ..outPoint = const Duration(seconds: 7)
         ..color = ColorGrade(saturation: 30, contrast: 10);
       final o = p.join(out.path, 'clip.mp4');
-      double last = 0;
-      await ExportProcess().run(Exporter.clipJob(c, o, ExportSettings()), (v) => last = v);
+      final job = Exporter.clipJob(c, o, ExportSettings());
+      late ExportStats last;
+      var updates = 0;
+      await ExportProcess().run(job, (s) {
+        last = s;
+        updates++;
+      });
       expect(await dur(o), closeTo(5, 0.15));
-      expect(last, greaterThan(0.9));
+      // Live-Statistiken für die Export-Anzeige
+      expect(updates, greaterThan(0));
+      expect(last.done, isTrue);
+      expect(last.progress, 1.0);
+      expect(last.frame, greaterThan(250)); // 5 s bei 59,94 fps
+      expect(last.sizeBytes, greaterThan(0));
+      expect(last.speed, greaterThan(0));
+      expect(last.outTime.inMilliseconds, closeTo(5000, 150));
+      // Eckdaten
+      final info = job.info!;
+      expect((info.width, info.height), (1920, 1080));
+      expect(info.resolutionLabel, contains('Full HD'));
+      expect(info.color, isTrue);
+      expect(info.codec, startsWith('H.264'));
+      print('Export-Info: ${info.encoder}, GPU ${info.gpu}, ${info.fpsLabel}, '
+          'Tempo ${last.speed}x, ${last.fps} fps, ${last.bitrateKbps} kbit/s');
     });
 
     test('Clip exportieren (schnell, ohne Neukodierung)', () async {
