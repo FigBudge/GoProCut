@@ -15,6 +15,9 @@ Ein schlanker Videoeditor für GoPro-Aufnahmen (Windows, Flutter + mpv + FFmpeg)
   mit Musik – im Quer- oder Hochformat 9:16. H.264/H.265, nutzt automatisch NVIDIA NVENC /
   Intel QSV / AMD AMF; für Einzelclips auch verlustfrei ohne Neukodierung.
 - Projekte speichern/öffnen (`.gpcut`), automatische Updates über GitHub Releases.
+- **Nichts geht verloren**: Der Bearbeitungsstand wird laufend automatisch gesichert
+  (`%APPDATA%\GoProCut\session.json`) und beim nächsten Start wiederhergestellt – auch nach
+  einem Absturz oder Update. Beim Schließen mit ungespeicherten Änderungen fragt GoPro Cut nach.
 
 ## Installation
 1. Den neuesten Installer herunterladen:

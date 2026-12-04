@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
@@ -11,6 +12,7 @@ import '../exporter.dart';
 import '../media_tools.dart';
 import '../models.dart';
 import '../preview_engine.dart';
+import '../session.dart';
 import '../updater.dart';
 import 'export_dialog.dart';
 import 'inspector.dart';
@@ -28,6 +30,9 @@ class EditorPage extends StatefulWidget {
 class _EditorPageState extends State<EditorPage> {
   final project = Project();
   late final PreviewEngine engine;
+  late final SessionStore session;
+  late final AppLifecycleListener _lifecycle;
+  bool _exitConfirmed = false;
   final timelineKey = GlobalKey<TimelineViewState>();
 
   bool dragging = false;
@@ -52,6 +57,9 @@ class _EditorPageState extends State<EditorPage> {
     super.initState();
     engine = PreviewEngine(project);
     HardwareKeyboard.instance.addHandler(_onKey);
+    session = SessionStore(project, projectPath: () => projectPath);
+    _lifecycle = AppLifecycleListener(onExitRequested: _onExitRequested);
+    _restoreSession();
     _checkTools();
     // Update-Prüfung im Hintergrund, ohne den Start zu verzögern.
     Updater.currentVersion().then((v) {
@@ -68,6 +76,8 @@ class _EditorPageState extends State<EditorPage> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
+    session.dispose();
     HardwareKeyboard.instance.removeHandler(_onKey);
     engine.dispose();
     project.dispose();
@@ -105,6 +115,10 @@ class _EditorPageState extends State<EditorPage> {
       }
       if (k == LogicalKeyboardKey.keyO) {
         openProject();
+        return true;
+      }
+      if (k == LogicalKeyboardKey.keyN) {
+        newProject();
         return true;
       }
       if (k == LogicalKeyboardKey.keyI) {
@@ -359,24 +373,86 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   /// Fragt bei ungespeicherten Änderungen nach. true = weitermachen.
-  Future<bool> confirmUnsaved() async {
+  /// [when] ergänzt den Satz, z. B. "vor dem Update".
+  Future<bool> confirmUnsaved({String when = 'vorher'}) async {
     if (!project.isDirty) return true;
-    final choice = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Ungespeicherte Änderungen'),
-        content: const Text('Dein Projekt hat ungespeicherte Änderungen. '
-            'Möchtest du es vor dem Update speichern?'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('Abbrechen')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'discard'), child: const Text('Nicht speichern')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('Speichern')),
-        ],
-      ),
-    );
+    final choice = await _askSave(when);
     if (choice == 'discard') return true;
     if (choice == 'save') return saveProject();
     return false;
+  }
+
+  /// 'save', 'discard' oder 'cancel'
+  Future<String> _askSave(String when) async {
+    final name = projectPath == null ? 'Dein Projekt' : '„${p.basenameWithoutExtension(projectPath!)}“';
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.save_outlined, size: 32),
+        title: const Text('Änderungen speichern?'),
+        content: Text('$name hat ungespeicherte Änderungen '
+            '(${project.clips.length} Clip${project.clips.length == 1 ? '' : 's'}, '
+            '${formatTime(project.totalDuration)}). Möchtest du sie $when speichern?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('Abbrechen')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'discard'), child: const Text('Nicht speichern')),
+          FilledButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: Text(projectPath == null ? 'Speichern …' : 'Speichern'),
+          ),
+        ],
+      ),
+    );
+    return choice ?? 'cancel';
+  }
+
+  // ------------------------------------------------------------------
+  // Sitzung: automatisch sichern, beim Start wiederherstellen,
+  // beim Schließen nachfragen
+  // ------------------------------------------------------------------
+
+  Future<void> _restoreSession() async {
+    final s = await session.restoreInto();
+    session.start();
+    if (s == null || !mounted) return;
+    setState(() => projectPath = s.projectPath);
+    if (project.clips.isEmpty && project.music == null) return;
+    engine.scrubTo(Duration.zero);
+    WidgetsBinding.instance.addPostFrameCallback((_) => timelineKey.currentState?.fit());
+    final missing = project.clips.where((c) => !File(c.path).existsSync()).length;
+    final what = s.dirty
+        ? 'Letzter Bearbeitungsstand wiederhergestellt (noch nicht gespeichert)'
+        : 'Projekt „${p.basenameWithoutExtension(s.projectPath ?? 'Projekt')}“ wieder geöffnet';
+    _toast(missing > 0 ? '$what · $missing Videodatei(en) fehlen' : what);
+  }
+
+  Future<AppExitResponse> _onExitRequested() async {
+    if (_exitConfirmed) return AppExitResponse.exit;
+    engine.pause();
+    if (project.isDirty) {
+      final choice = await _askSave('vor dem Schließen');
+      if (choice == 'cancel') return AppExitResponse.cancel;
+      if (choice == 'save' && !await saveProject()) return AppExitResponse.cancel;
+      if (choice == 'discard') {
+        await session.discardChanges();
+        _exitConfirmed = true;
+        return AppExitResponse.exit;
+      }
+    }
+    await session.save();
+    _exitConfirmed = true;
+    return AppExitResponse.exit;
+  }
+
+  Future<void> newProject() async {
+    if (!await confirmUnsaved()) return;
+    if (engine.mode == PreviewMode.source) await engine.exitSource();
+    engine.pause();
+    project.loadJsonString('{"clips": [], "music": null}');
+    setState(() => projectPath = null);
+    await session.clear();
+    engine.scrubTo(Duration.zero);
   }
 
   // ------------------------------------------------------------------
@@ -438,10 +514,16 @@ class _EditorPageState extends State<EditorPage> {
 
   void _openUpdateDialog(ReleaseInfo r) {
     engine.pause();
-    showUpdateDialog(context, r, appVersion, confirmUnsaved: confirmUnsaved);
+    showUpdateDialog(context, r, appVersion, confirmUnsaved: () async {
+      final ok = await confirmUnsaved(when: 'vor dem Update');
+      // Stand sichern, damit er nach dem Neustart wieder da ist.
+      if (ok) await session.save();
+      return ok;
+    });
   }
 
   Future<void> openProject() async {
+    if (!await confirmUnsaved()) return;
     final f = await openFile(acceptedTypeGroups: [_projectGroup]);
     if (f == null) return;
     try {
@@ -730,10 +812,18 @@ class _EditorPageState extends State<EditorPage> {
               Icon(Icons.movie_filter_rounded, color: cs.primary),
               const SizedBox(width: 8),
               const Text('GoPro Cut', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
-              if (projectPath != null) ...[
+              if (projectPath != null || hasClips) ...[
                 const SizedBox(width: 10),
-                Text('· ${p.basenameWithoutExtension(projectPath!)}',
-                    style: TextStyle(color: cs.onSurfaceVariant)),
+                Tooltip(
+                  message: project.isDirty
+                      ? 'Ungespeicherte Änderungen – werden automatisch gesichert und beim Schließen nachgefragt'
+                      : 'Alles gespeichert',
+                  child: Text(
+                    '· ${projectPath == null ? 'Unbenanntes Projekt' : p.basenameWithoutExtension(projectPath!)}'
+                    '${project.isDirty ? '  •' : ''}',
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ),
               ],
               const SizedBox(width: 20),
               _tb(Icons.video_library_outlined, 'Videos importieren', importFiles, tip: 'Strg+I'),
@@ -755,9 +845,11 @@ class _EditorPageState extends State<EditorPage> {
                   if (v == 'save') saveProject();
                   if (v == 'saveas') saveProject(saveAs: true);
                   if (v == 'open') openProject();
+                  if (v == 'new') newProject();
                   if (v == 'update') checkForUpdates();
                 },
                 itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'new', child: Text('Neues Projekt  (Strg+N)')),
                   const PopupMenuItem(value: 'open', child: Text('Projekt öffnen …  (Strg+O)')),
                   const PopupMenuItem(value: 'save', child: Text('Projekt speichern  (Strg+S)')),
                   const PopupMenuItem(value: 'saveas', child: Text('Speichern unter …')),

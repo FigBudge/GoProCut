@@ -311,6 +311,20 @@ class Project extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Gesicherte Sitzung laden (ohne Rückgängig-Schritt).
+  /// [dirty] = es gab ungespeicherte Änderungen.
+  void restoreSession(String json, {required bool dirty}) {
+    _restore(json);
+    _undo.clear();
+    _redo.clear();
+    selection = Selection.none;
+    selectedClipId = null;
+    selectedIds.clear();
+    revision++;
+    _savedRevision = dirty ? revision - 1 : revision;
+    notifyListeners();
+  }
+
   Duration get totalDuration =>
       clips.fold(Duration.zero, (sum, c) => sum + c.length);
 
