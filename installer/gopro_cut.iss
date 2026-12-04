@@ -6,7 +6,7 @@
 ; Wird von installer\release.ps1 hochgezählt; build_installer.ps1 übergibt
 ; die Version aus pubspec.yaml zusätzlich per /DAppVersion.
 #ifndef AppVersion
-  #define AppVersion "1.1.2"
+  #define AppVersion "1.1.3"
 #endif
 #define AppExe "gopro_cut.exe"
 #define BuildDir "..\build\windows\x64\runner\Release"
